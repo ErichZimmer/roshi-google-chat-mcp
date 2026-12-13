@@ -803,7 +803,7 @@ class TestRoshiGoogleChatMCP(unittest.TestCase):
         )
 
         # Validate version consistency across manifests & package
-        self.assertEqual(__version__, "0.3.4")
+        self.assertEqual(__version__, "0.3.5")
         self.assertIn(f'version = "{__version__}"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         for rel in (
             "plugin.json",

@@ -747,6 +747,9 @@ def select_voice_download_url(
 ) -> str | None:
     """Select the best newly captured authenticated Google Chat voice audio download URL."""
     seen_before = {str(u) for u in (pre_existing_urls or []) if u}
+    captured_set = {
+        str(u).strip() for u in (captured_urls or []) if str(u or "").strip().startswith(("http://", "https://"))
+    }
     ordered: list[str] = []
     for bucket in (captured_urls or [], audio_srcs or [], perf_urls or []):
         for raw in bucket:
@@ -757,13 +760,14 @@ def select_voice_download_url(
     if not ordered:
         return None
 
-    def _score(u: str) -> tuple[int, int, int, int]:
+    def _score(u: str) -> tuple[int, int, int, int, int]:
         low = u.lower()
+        is_captured = 1 if u in captured_set else 0
         is_new = 1 if u not in seen_before else 0
         is_download = 1 if ("get_attachment_url" in low and "download_url" in low) else 0
         is_attachment = 1 if "get_attachment_url" in low else 0
         is_audio = 1 if any(tok in low for tok in ("audio", "voice", "opus", "webm", "m4a", "mpeg", "mp4")) else 0
-        return (is_new, is_download, is_attachment, is_audio)
+        return (is_captured, is_new, is_download, is_attachment, is_audio)
 
     # Prefer highest score; break ties by latest captured occurrence
     best_idx = 0

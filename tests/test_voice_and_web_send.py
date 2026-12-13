@@ -1,4 +1,4 @@
-"""Unit tests for v0.3.4 live Google Chat web breakthroughs:
+"""Unit tests for v0.3.5 live Google Chat web breakthroughs:
 1. Native inline voice message sending (chunked b64, ffmpeg cap protection, 1ms gUM prime,
    microphone_permission_required structured errors, dry_run safety, Roshi Speech auto-TTS).
 2. Wiz compose-box ClipboardEvent('paste') send, space_id URL guard, Send button click & clear verification.
@@ -309,6 +309,19 @@ def test_eval_with_user_gesture_unwraps_twin_bridge_double_result() -> None:
     )
     with pytest.raises(RuntimeError, match="TypeError: boom"):
         voice_web.eval_with_user_gesture(p_err, "(() => { throw new TypeError('boom'); })()")
+
+
+def test_select_voice_download_url_prefers_captured_over_preloaded_perf() -> None:
+    """When Google Chat preloads multiple DOWNLOAD_URLs in PerformanceResourceTiming, captured play() src wins."""
+    clicked_url = "https://chat.google.com/api/get_attachment_url?url_type=DOWNLOAD_URL&attachment_token=NEW_022&content_type=audio%2Fmpeg"
+    older_perf_url = "https://chat.google.com/api/get_attachment_url?url_type=DOWNLOAD_URL&attachment_token=OLD_010&content_type=audio%2Fmpeg"
+    chosen = voice_web.select_voice_download_url(
+        captured_urls=[clicked_url],
+        perf_urls=[clicked_url, older_perf_url],
+        audio_srcs=[],
+        pre_existing_urls={clicked_url, older_perf_url},
+    )
+    assert chosen == clicked_url
 
 
 # ----------------------------------------------------------------------
