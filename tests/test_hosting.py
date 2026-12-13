@@ -980,6 +980,7 @@ def test_clean_chrome_launch_has_no_unsupported_flags(tmp_path: Path) -> None:
         }
     ]
     with (
+        mock.patch("gchat_mcp.twin_bridge_client.ensure_twin_bridge_session", return_value=None),
         mock.patch.object(auth, "detect_installed_browsers", return_value=fake_browsers),
         mock.patch.object(auth, "detect_live_browser_cdp", return_value=None),
         mock.patch.object(auth, "_wake_live_browser_for_cdp", return_value=None),
@@ -1088,6 +1089,7 @@ def test_live_chrome_cdp_attach_and_headless_cookie_hydration(tmp_path: Path) ->
         "source": "devtools_active_port",
     }
     with (
+        mock.patch("gchat_mcp.twin_bridge_client.ensure_twin_bridge_session", return_value=None),
         mock.patch.object(auth, "detect_installed_browsers", return_value=fake_browsers),
         mock.patch.object(auth, "detect_live_browser_cdp", return_value=fake_cdp),
         mock.patch("playwright.sync_api.sync_playwright", return_value=_FakePWCDP()),
@@ -1121,6 +1123,7 @@ def test_live_chrome_cdp_attach_and_headless_cookie_hydration(tmp_path: Path) ->
 
     # 4. open_remote_debugging_setup opens chrome://inspect/#remote-debugging when not yet enabled
     with (
+        mock.patch("gchat_mcp.twin_bridge_client.ensure_twin_bridge_session", return_value=None),
         mock.patch.object(auth, "detect_installed_browsers", return_value=fake_browsers),
         mock.patch.object(auth, "detect_live_browser_cdp", return_value=None),
         mock.patch.object(auth, "_wake_live_browser_for_cdp", return_value=None),

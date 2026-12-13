@@ -455,12 +455,12 @@ class TestRoshiGoogleChatMCP(unittest.TestCase):
         self.assertEqual(out_res["due_count"], 1)
         self.assertEqual(out_res["dispatched"][0]["status"], "sent")
 
-    def test_6_mcp_server_registers_all_35_tools(self) -> None:
+    def test_6_mcp_server_registers_all_37_tools(self) -> None:
         from gchat_mcp import server
 
         tools = server.mcp._tool_manager.list_tools()
         names = {t.name for t in tools}
-        self.assertEqual(len(names), 35)
+        self.assertEqual(len(names), 37)
         for expected in (
             "chat_doctor",
             "connect_account",
@@ -470,16 +470,18 @@ class TestRoshiGoogleChatMCP(unittest.TestCase):
             "manage_hosting",
             "open_dashboard",
             "open_account_setup",
-            "open_dashboard",
             "list_spaces",
             "get_thread",
             "search_messages",
             "get_unread_digest",
+            "extract_attachment",
+            "download_voice_message",
             "sync_spaces",
             "import_takeout",
             "export_space",
             "resume_export",
             "send_message",
+            "send_voice_message",
             "send_card_message",
             "manage_reaction",
             "manage_ignore_list",
@@ -801,7 +803,7 @@ class TestRoshiGoogleChatMCP(unittest.TestCase):
         )
 
         # Validate version consistency across manifests & package
-        self.assertEqual(__version__, "0.3.1")
+        self.assertEqual(__version__, "0.3.3")
         self.assertIn(f'version = "{__version__}"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         for rel in (
             "plugin.json",

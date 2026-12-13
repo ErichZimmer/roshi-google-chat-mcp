@@ -191,6 +191,14 @@ def _match_session(
         for s in active:
             if str(s.get("profile_email") or "").strip().lower() == hint:
                 return s
+        # Caller explicitly targeted a specific email; never collide with a session belonging
+        # to a DIFFERENT known email (only allow a session with blank/unknown profile_email).
+        unknown_email = [
+            s for s in active
+            if not str(s.get("profile_email") or "").strip()
+            and (not bid or str(s.get("browser") or "").lower() == bid)
+        ]
+        return unknown_email[0] if unknown_email else None
     if bid:
         same_browser = [s for s in active if str(s.get("browser") or "").lower() == bid]
         if same_browser:

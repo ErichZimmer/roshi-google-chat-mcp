@@ -3922,6 +3922,33 @@ class HostingManager:
                     str(payload.get("space_id") or ""),
                     str(payload.get("text") or ""),
                 )
+            elif op == "send_voice_message_raw":
+                prof = store.get_account(payload.get("account"))
+                res = cli_obj._web_send_voice_message_once(
+                    prof,
+                    str(payload.get("space_id") or ""),
+                    Path(str(payload.get("audio_path") or "")),
+                    text=str(payload.get("text") or ""),
+                    synthesized_meta=payload.get("synthesized_meta"),
+                )
+            elif op == "download_voice_message_raw":
+                prof = store.get_account(payload.get("account"))
+                res = cli_obj._web_download_voice_message_once(
+                    prof,
+                    str(payload.get("space_id") or ""),
+                    play_index=int(payload.get("play_index", -1)),
+                    output_path=payload.get("output_path"),
+                    message_id=payload.get("message_id"),
+                )
+            elif op == "send_voice_message":
+                res = cli_obj.send_voice_message(
+                    str(payload.get("space") or ""),
+                    audio_path=payload.get("audio_path"),
+                    text=payload.get("text"),
+                    voice_profile=payload.get("voice_profile"),
+                    account=payload.get("account"),
+                    dry_run=bool(payload.get("dry_run", True)),
+                )
             elif op == "sync_space":
                 res = cli_obj.sync_space(
                     str(payload.get("space") or ""),

@@ -175,14 +175,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_re.add_argument("--expand-until-to-now", action="store_true")
 
     # send
-    p_send = sub.add_parser("send", help="Send a Google Chat message (supports --dry-run)")
+    p_send = sub.add_parser("send", help="Send a Google Chat message (supports --dry-run and --voice)")
     p_send.add_argument("space")
     p_send.add_argument("text")
     p_send.add_argument("--account", default=None)
     p_send.add_argument("--thread", default=None)
     p_send.add_argument("--thread-key", default=None)
     p_send.add_argument("--attach", action="append", default=[])
+    p_send.add_argument("--voice", action="store_true", help="Send as a native inline voice message")
+    p_send.add_argument("--voice-profile", default=None, help="Optional Roshi Speech voice profile for --voice")
     p_send.add_argument("--dry-run", action="store_true")
+
+    # send-voice
+    p_sv = sub.add_parser("send-voice", help="Send a native inline Google Chat voice message (from --audio or --text TTS)")
+    p_sv.add_argument("space")
+    p_sv.add_argument("--audio", dest="audio_path", default=None, help="Local audio file (.mp3/.wav/.m4a/.ogg)")
+    p_sv.add_argument("--text", default=None, help="Spoken text to synthesize via Roshi Speech MCP")
+    p_sv.add_argument("--voice-profile", default=None, help="Optional Roshi Speech voice profile name")
+    p_sv.add_argument("--account", default=None)
+    p_sv.add_argument("--dry-run", action="store_true")
+
+    # download-voice
+    p_dv = sub.add_parser("download-voice", help="Silently capture & download an untranscribed Google Chat voice message")
+    p_dv.add_argument("space")
+    p_dv.add_argument("--index", dest="play_index", type=int, default=-1, help="Play button index (default -1 = latest)")
+    p_dv.add_argument("--output", default=None, help="Optional destination file or directory path")
+    p_dv.add_argument("--account", default=None)
+    p_dv.add_argument("--message-id", default=None)
 
     # webhook
     p_wh = sub.add_parser("webhook", help="Manage and send via Incoming Webhooks")
@@ -478,7 +497,34 @@ def main(argv: list[str] | None = None) -> int:
                 thread_name=args.thread,
                 thread_key=args.thread_key,
                 attachments=args.attach or None,
+                voice_message=bool(args.voice),
+                voice_profile=args.voice_profile,
                 dry_run=args.dry_run,
+            )
+        )
+        return 0
+
+    if args.cmd == "send-voice":
+        _print_json(
+            client.send_voice_message(
+                args.space,
+                audio_path=args.audio_path,
+                text=args.text,
+                voice_profile=args.voice_profile,
+                account=args.account,
+                dry_run=args.dry_run,
+            )
+        )
+        return 0
+
+    if args.cmd == "download-voice":
+        _print_json(
+            client.download_voice_message(
+                args.space,
+                account=args.account,
+                play_index=args.play_index,
+                output_path=args.output,
+                message_id=args.message_id,
             )
         )
         return 0

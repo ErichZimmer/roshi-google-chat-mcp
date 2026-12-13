@@ -120,9 +120,9 @@ cd roshi-google-chat-mcp
 | --- | --- |
 | **Diagnostics, Auth & Webhooks** | `chat_doctor`, `connect_account`, `setup_oauth`, `list_accounts`, `manage_accounts`, `manage_webhooks` |
 | **Spaces, Members & Read State** | `list_spaces`, `get_space`, `list_members`, `create_space`, `manage_read_state` |
-| **Read, Thread, Search & Digest** | `get_messages`, `get_thread`, `search_messages`, `get_unread_digest`, `extract_attachment` |
+| **Read, Thread, Search & Digest** | `get_messages`, `get_thread`, `search_messages`, `get_unread_digest`, `extract_attachment`, `download_voice_message` |
 | **Vault Sync, Takeout & Export** | `sync_spaces`, `import_takeout`, `export_space`, `resume_export` |
-| **Send, Cards v2, Edit & React** | `send_message`, `send_card_message`, `send_webhook_message`, `manage_message`, `manage_reaction` |
+| **Send, Voice, Cards v2 & React** | `send_message`, `send_voice_message`, `send_card_message`, `send_webhook_message`, `manage_message`, `manage_reaction` |
 | **Lockable Privacy Policy** | `get_privacy_policy`, `manage_ignore_list`, `manage_redaction_rules`, `test_redaction` |
 | **Watch Triggers & Outbox** | `manage_watch_rules`, `manage_chat_watcher`, `manage_scheduled_messages` |
 
@@ -153,8 +153,10 @@ cd roshi-google-chat-mcp
 .\gchat-tool.ps1 export "Engineering" --output "$HOME\GoogleChatExports\Engineering"
 .\gchat-tool.ps1 resume-export "$HOME\GoogleChatExports\Engineering" --expand-until-to-now
 
-# Safeguarded sends, webhooks, privacy lock & watcher daemon
+# Safeguarded sends, native voice messages, webhooks, privacy lock & watcher daemon
 .\gchat-tool.ps1 send "Engineering" "Calm waters ahead." --dry-run
+.\gchat-tool.ps1 send-voice "Engineering" --text "Quick status update from local speech." --voice-profile default --dry-run
+.\gchat-tool.ps1 download-voice "Engineering" --index -1 --output "$HOME\GoogleChatExports\voice.mp3"
 .\gchat-tool.ps1 webhook add ops "https://chat.googleapis.com/v1/spaces/.../messages?key=...&token=..."
 .\gchat-tool.ps1 policy ignore-add spaces "Attorney*"
 .\gchat-tool.ps1 policy preset-on ssn
@@ -167,7 +169,7 @@ cd roshi-google-chat-mcp
 ## Security & Trust Boundary
 
 - **Zero credential leakage**: OAuth tokens, service-account keys, browser cookies, and Incoming Webhook tokens stay private inside `~/.roshi-google-chat-mcp/` (`0600` on POSIX) and are never returned in tool outputs.
-- **Safeguarded mutations**: `send_message`, `send_card_message`, `send_webhook_message`, `create_space`, and `manage_message` default to `dry_run=True`.
+- **Safeguarded mutations**: `send_message`, `send_voice_message`, `send_card_message`, `send_webhook_message`, `create_space`, and `manage_message` default to `dry_run=True`.
 - **Tamper-resistant CLI lock**: `.\gchat-tool.ps1 policy lock` prevents AI agents from removing ignore entries or weakening redaction presets until unlocked from your terminal.
 - **Non-destructive chain-of-custody**: Local vaults (`~/RoshiGoogleChat/`) and exports (`~/GoogleChatExports/`) live outside repositories and never erase prior versions when messages are edited or deleted remotely.
 

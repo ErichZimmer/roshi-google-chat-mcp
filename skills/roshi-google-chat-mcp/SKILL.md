@@ -33,7 +33,7 @@ The **Buddha of Automated Communication** for **Google Chat** — connects Antig
   - Inclusive `until` (`YYYY-MM-DD` includes through `23:59:59.999` local time) and anti-oracle post-redaction filtering.
 - **Read a space or thread**: `get_messages(space, ...)` and `get_thread(space, thread_id)` (chronological thread view with reactions & edit history).
 - **Calm cross-account digest**: `get_unread_digest(since="24h", sync_first=False)` summarizes unread spaces, `@mentions`, and any remotely deleted messages preserved by the vault.
-- **Extract one attachment**: `extract_attachment(message_id, attachment_index=0)` saves a single file with SHA-256 digest for direct inspection.
+- **Extract one attachment / untranscribed voice message**: `extract_attachment(message_id, attachment_index=0)` saves a single file with SHA-256 digest for direct inspection; for received web voice messages lacking a DOM transcript, call `download_voice_message(space, play_index=-1, output_path=...)` to silently capture (muted, zero playback) and download the authenticated audio stream into the SHA-256 vault.
 
 ## 3. Sync, Google Takeout Import & Resumable Exports
 
@@ -47,11 +47,12 @@ The **Buddha of Automated Communication** for **Google Chat** — connects Antig
 ## 4. Sending, Interactive Cards v2, Reactions & Scheduled Outbox
 
 - **Safeguarded sends (`dry_run=True` default)**:
-  - `send_message(space, text, thread_name=..., thread_key=..., attachments=[...], dry_run=True)`
+  - `send_message(space, text, thread_name=..., thread_key=..., attachments=[...], voice_message=False, voice_profile=..., dry_run=True)` — web mode uses verified Wiz `ClipboardEvent('paste')` with `space_id` URL guards and compose-clear verification.
+  - `send_voice_message(space, audio_path=...|text=..., voice_profile=..., account=..., dry_run=True)` — sends native inline Google Chat voice messages in web mode (from a local audio file or auto-synthesized via `roshi-speech-mcp` at `https://roshi.speech.local/`), using chunked base64 staging under Chrome Native Messaging's 1 MB cap and 1ms mic-enumeration priming (zero room audio captured).
   - `send_card_message(title, space=...|webhook=..., subtitle=..., body_text=..., key_values=[...], buttons=[...], dry_run=True)`
   - `send_webhook_message(webhook, text, thread_key=..., dry_run=True)`
   - `manage_message(action="update"|"delete", message_id=..., new_text=..., dry_run=True)`
-  - Always confirm exact destination, text/card, and attachments with the user before setting `dry_run=False`.
+  - Always confirm exact destination, text/voice/card, and attachments with the user before setting `dry_run=False`.
 - **Reactions**: `manage_reaction(action="list"|"add"|"delete", message_id=..., emoji="✅")`.
 - **Scheduled Outbox Queue**: `manage_scheduled_messages(action="schedule"|"list"|"cancel"|"process", space=..., text=..., send_at=...|delay_minutes=...)`.
 

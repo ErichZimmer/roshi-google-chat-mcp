@@ -1170,6 +1170,49 @@ class AccountProfile:
         }
 
 
+def resolve_account_hint(
+    profile: AccountProfile | None,
+    *,
+    fallback: str | None = None,
+) -> str | None:
+    """Resolve the best TWiN's Bridge `account_hint`, always preferring a full `@`-email.
+
+    Even when callers invoke tools by a friendly label or alias (e.g. `account='work'`),
+    passing the resolved profile's full email address guarantees TWiN's Bridge matches
+    the exact Chrome profile instead of colliding with the Default profile.
+    """
+    candidates: list[str] = []
+    if profile is not None:
+        if profile.email:
+            candidates.append(str(profile.email).strip())
+        if isinstance(profile.extra, dict):
+            for key in ("profile_email", "email", "account_email", "gaia_email"):
+                v = str(profile.extra.get(key) or "").strip()
+                if v:
+                    candidates.append(v)
+        if profile.alias:
+            candidates.append(str(profile.alias).strip())
+        for lbl in profile.labels or []:
+            s = str(lbl or "").strip()
+            if s:
+                candidates.append(s)
+    if fallback:
+        candidates.append(str(fallback).strip())
+
+    # 1. Always prefer any full email containing '@'
+    for cand in candidates:
+        if "@" in cand and "." in cand.split("@", 1)[-1]:
+            return cand
+    for cand in candidates:
+        if "@" in cand:
+            return cand
+    # 2. Fallback to first non-empty identifier if no email is known yet
+    for cand in candidates:
+        if cand:
+            return cand
+    return None
+
+
 class AccountStore:
     """Manages multi-account Google Chat profiles, OAuth tokens, and web profiles."""
 
@@ -2289,7 +2332,7 @@ def browser_login_web_session(
         if (existing_profile and isinstance(existing_profile.extra, dict))
         else ""
     )
-    acct_hint = (existing_profile.email if existing_profile and existing_profile.email else "") or (alias or "")
+    acct_hint = resolve_account_hint(existing_profile, fallback=alias) or ""
     target_chrome_prof = profile_directory or saved_chrome_prof or None
 
     # Primary zero-prompt path: TWiN's Bridge MV3 extension (silent cookie hydration first, then live tab if sign-in needed)

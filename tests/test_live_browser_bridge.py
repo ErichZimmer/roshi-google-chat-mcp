@@ -170,13 +170,20 @@ def test_web_send_message_resolves_space_name_from_live_sidebar_without_headless
     )
 
     fake_page = mock.MagicMock()
-    fake_page.url = "https://chat.google.com/u/0/"
+    fake_page.url = "https://chat.google.com/u/0/app/chat/TWIN123"
     fake_box = mock.MagicMock()
     fake_page.locator.return_value.last = fake_box
     fake_group_loc = mock.MagicMock()
     fake_group_loc.count.return_value = 1
     fake_group_loc.is_visible.return_value = True
     fake_page.locator.return_value.first = fake_group_loc
+    fake_page.evaluate.side_effect = lambda script, arg=None: (
+        "https://chat.google.com/u/0/app/chat/TWIN123"
+        if "location.href" in str(script) and "DataTransfer" not in str(script)
+        else {"ok": True, "len": len(arg["text"])} if isinstance(arg, dict) and "text" in arg
+        else {"found": True, "clicked": True, "wasDisabled": False} if "Send message" in str(script)
+        else {"found": True, "cleared": True, "len": 0}
+    )
 
     fake_ctx = mock.MagicMock()
     fake_ctx.cookies.return_value = [{"name": "SAPISID", "value": "live-sapisid", "domain": ".google.com", "path": "/"}]
@@ -214,8 +221,8 @@ def test_web_send_message_resolves_space_name_from_live_sidebar_without_headless
         sent = client._web_send_message_once(prof, "TWiN", "Slide deck")
         assert sent["status"] == "sent_via_web"
         assert sent["space_id"] == "spaces/TWIN123"
-        fake_box.fill.assert_called_once_with("Slide deck")
-        fake_page.keyboard.press.assert_called_with("Enter")
+        assert sent["send_method"] == "clipboard_paste"
+        assert sent["compose_cleared"] is True
 
 
 def test_live_browser_session_expired_does_not_loop_45s_headless(tmp_path: Path) -> None:

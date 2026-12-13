@@ -1,0 +1,665 @@
+"""Unit tests for v0.3.3 live Google Chat web breakthroughs:
+1. Native inline voice message sending (chunked b64, ffmpeg cap protection, 1ms gUM prime,
+   microphone_permission_required structured errors, dry_run safety, Roshi Speech auto-TTS).
+2. Wiz compose-box ClipboardEvent('paste') send, space_id URL guard, Send button click & clear verification.
+3. Untranscribed incoming voice message silent muted capture & authenticated cookie download.
+4. Multi-profile `@`-email `account_hint` resolution & TWiN's Bridge session non-collision.
+5. CLI & MCP tool surface parity (`send-voice`, `download-voice`, `send --voice`).
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import sys
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import pytest
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+
+from gchat_mcp import auth, cli, policy, twin_bridge_client, vault, voice_web  # noqa: E402
+from gchat_mcp.client import GoogleChatClient  # noqa: E402
+
+
+def _make_env(tmp_path: Path) -> tuple[auth.AccountStore, policy.PrivacyPolicy, vault.ChatVault]:
+    state_dir = tmp_path / "state"
+    vault_dir = tmp_path / "vault"
+    store = auth.AccountStore(state_dir=state_dir)
+    pol = policy.PrivacyPolicy(path=state_dir / "privacy_policy.json")
+    chat_vault = vault.ChatVault(vault_dir=vault_dir, policy=pol)
+    return store, pol, chat_vault
+
+
+# ----------------------------------------------------------------------
+# 1. Payload Cap Protection (Chunking + Optional ffmpeg Compression)
+# ----------------------------------------------------------------------
+
+
+def test_prepare_voice_audio_payload_single_and_chunked(tmp_path: Path) -> None:
+    small_file = tmp_path / "small.mp3"
+    small_bytes = b"ID3" + (b"\x00\x01\x02\x03" * 200)
+    small_file.write_bytes(small_bytes)
+
+    prep_small = voice_web.prepare_voice_audio_payload(
+        small_file,
+        max_single_b64_bytes=650_000,
+        allow_ffmpeg_compress=False,
+    )
+    assert prep_small["chunk_count"] == 1
+    assert prep_small["compressed"] is False
+    assert base64.b64decode(prep_small["chunks"][0]) == small_bytes
+
+    # Oversized payload (> 650 KB base64) splits safely into <= 400 KB chunks (well below Chrome 1 MB cap)
+    large_file = tmp_path / "long_clip.mp3"
+    large_bytes = b"ID3" + (b"\x55" * 700_000)  # ~933 KB base64
+    large_file.write_bytes(large_bytes)
+
+    prep_large = voice_web.prepare_voice_audio_payload(
+        large_file,
+        max_single_b64_bytes=650_000,
+        chunk_b64_size=400_000,
+        allow_ffmpeg_compress=False,
+    )
+    assert prep_large["chunk_count"] >= 3
+    assert all(len(c) <= 400_000 for c in prep_large["chunks"])
+    reassembled = base64.b64decode("".join(prep_large["chunks"]))
+    assert reassembled == large_bytes
+
+
+def test_prepare_voice_audio_payload_uses_ffmpeg_when_oversized(tmp_path: Path) -> None:
+    src = tmp_path / "huge.wav"
+    src.write_bytes(b"RIFF" + (b"\x11" * 600_000))  # ~800 KB base64
+
+    compressed_tmp = tmp_path / "compressed.mp3"
+    compressed_tmp.write_bytes(b"ID3" + (b"\x22" * 50_000))  # ~66 KB base64
+
+    with mock.patch.object(voice_web, "compress_audio_with_ffmpeg", return_value=compressed_tmp) as mock_ff:
+        prep = voice_web.prepare_voice_audio_payload(
+            src,
+            max_single_b64_bytes=650_000,
+            allow_ffmpeg_compress=True,
+        )
+        mock_ff.assert_called_once_with(src.resolve())
+        assert prep["compressed"] is True
+        assert prep["chunk_count"] == 1
+        assert prep["payload_bytes"] == compressed_tmp.stat().st_size
+
+
+# ----------------------------------------------------------------------
+# 2. Voice JS Builder, 1ms gUM Prime, Mic Permission Errors & Cleanup
+# ----------------------------------------------------------------------
+
+
+def test_build_voice_prime_and_hook_js_contains_required_invariants() -> None:
+    js_inline = voice_web.build_voice_prime_and_hook_js("AAAA_TEST_123", inline_b64="SUQz")
+    assert "AAAA_TEST_123" in js_inline
+    assert "location.href" in js_inline
+    assert "realGum({audio: true, video: false})" in js_inline
+    assert "prime.getTracks().forEach(t => t.stop())" in js_inline
+    assert "createMediaStreamDestination" in js_inline
+    assert "0.00001" in js_inline
+    assert "Add voice message" in js_inline
+    assert "microphone_permission_required" in js_inline
+    # Leaves enumerateDevices intact!
+    assert "enumerateDevices =" not in js_inline
+
+    js_chunked = voice_web.build_voice_prime_and_hook_js("AAAA_TEST_123", inline_b64=None)
+    assert "window.__roshiVoiceChunks" in js_chunked
+
+
+def test_send_native_voice_on_page_mic_permission_error_and_restore(tmp_path: Path) -> None:
+    clip = tmp_path / "clip.mp3"
+    clip.write_bytes(b"ID3" + (b"\x00" * 512))
+
+    eval_calls: list[str] = []
+
+    class _FakeBridgePage:
+        tab_id = 99
+        _debugger_attached = False
+
+        def __init__(self) -> None:
+            self.client = mock.MagicMock()
+            self.client.dispatch.return_value = {
+                "result": {
+                    "value": {
+                        "ok": False,
+                        "reason": "microphone_permission_required",
+                        "err": "NotAllowedError: Permission denied",
+                    }
+                }
+            }
+
+        def evaluate(self, script: str, arg: Any = None) -> Any:
+            eval_calls.append(script)
+            return {"restored": True}
+
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+    page = _FakeBridgePage()
+    res = voice_web.send_native_voice_on_page(
+        page,
+        "AAAA_TEST_123",
+        clip,
+        account="user_acct",
+        space_id="spaces/AAAA_TEST_123",
+        space_name="Test Space",
+    )
+    assert res["status"] == "microphone_permission_required"
+    assert res["action_required"] == "grant_chrome_mic_permission_once"
+    assert "https://chat.google.com" in res["error"]
+    assert "Allow" in res["error"]
+    # Verify CDP Runtime.evaluate was invoked with userGesture=True!
+    page.client.dispatch.assert_called_once()
+    call_action, call_params = page.client.dispatch.call_args[0]
+    assert call_action == "cdp.command"
+    assert call_params["method"] == "Runtime.evaluate"
+    assert call_params["params"]["userGesture"] is True
+    # Verify finally block restored getUserMedia & closed AudioContext
+    assert any("window.__roshiRealGum" in s for s in eval_calls)
+
+
+def test_send_native_voice_on_page_recording_disabled_dialog_returns_structured_error(tmp_path: Path) -> None:
+    clip = tmp_path / "clip.mp3"
+    clip.write_bytes(b"ID3" + (b"\x00" * 512))
+
+    restored = {"called": False}
+
+    class _FakeDisabledPage:
+        tab_id = 77
+        _debugger_attached = False
+
+        def __init__(self) -> None:
+            self.client = mock.MagicMock()
+            self.client.dispatch.return_value = {
+                "result": {"value": {"ok": True, "ctxState": "running", "duration": 2.0}}
+            }
+
+        def evaluate(self, script: str, arg: Any = None) -> Any:
+            if "window.__roshiRealGum" in script:
+                restored["called"] = True
+                return {"restored": True}
+            if "Audio Recording Dialog" in script and "Start recording" in script:
+                return {
+                    "hasDialog": True,
+                    "clicked": False,
+                    "text": "Recording disabled",
+                    "recordingDisabled": True,
+                }
+            return None
+
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+    page = _FakeDisabledPage()
+    res = voice_web.send_native_voice_on_page(
+        page,
+        "AAAA_TEST_123",
+        clip,
+        account="user_acct",
+        space_id="spaces/AAAA_TEST_123",
+        space_name="Test Space",
+    )
+    assert res["status"] == "microphone_permission_required"
+    assert "Recording disabled" in res["detail"]
+    assert restored["called"] is True
+
+
+def test_send_native_voice_on_page_happy_path_chunked(tmp_path: Path) -> None:
+    clip = tmp_path / "long_voice.mp3"
+    clip.write_bytes(b"ID3" + (b"\x33" * 200_000))  # ~266 KB b64
+
+    staged_chunks: list[str] = []
+    events: list[str] = []
+
+    class _FakeSuccessPage:
+        tab_id = 101
+        _debugger_attached = False
+
+        def __init__(self) -> None:
+            self.client = mock.MagicMock()
+            self.client.dispatch.return_value = {
+                "result": {"value": {"ok": True, "ctxState": "running", "duration": 1.2}}
+            }
+
+        def evaluate(self, script: str, arg: Any = None) -> Any:
+            if "window.__roshiVoiceChunks = []" in script and "window.__roshiRealGum" not in script:
+                events.append("chunks_init")
+                return True
+            if "window.__roshiVoiceChunks.push" in script:
+                staged_chunks.append(str(arg))
+                return len(staged_chunks)
+            if "Start recording" in script:
+                events.append("start_clicked")
+                return {"hasDialog": True, "clicked": True, "text": "", "recordingDisabled": False}
+            if "Stop recording|Stop|Pause|Finish" in script:
+                events.append("stop_visible")
+                return True
+            if "createBufferSource" in script:
+                events.append("played_audio")
+                return {"started": True, "dur": 0.05}
+            if "Stop recording|Stop|Finish|Done" in script:
+                events.append("stop_clicked")
+                return {"stopped": True}
+            if "/^Send$/i" in script:
+                events.append("send_clicked")
+                return {"sent": True, "label": "Send"}
+            if "window.__roshiRealGum" in script:
+                events.append("restored")
+                return {"restored": True}
+            return None
+
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+    page = _FakeSuccessPage()
+    with mock.patch.object(voice_web.time, "sleep"):
+        res = voice_web.send_native_voice_on_page(
+            page,
+            "AAAA_TEST_123",
+            clip,
+            account="user_acct",
+            space_id="spaces/AAAA_TEST_123",
+            space_name="Test Space",
+            max_single_b64_bytes=120_000,
+            chunk_b64_size=100_000,
+            allow_ffmpeg_compress=False,
+        )
+
+    assert res["status"] == "sent_voice_via_web"
+    assert res["chunk_count"] >= 3
+    assert len(staged_chunks) == res["chunk_count"]
+    assert events == [
+        "chunks_init",
+        "start_clicked",
+        "stop_visible",
+        "played_audio",
+        "stop_clicked",
+        "send_clicked",
+        "restored",
+    ]
+
+
+# ----------------------------------------------------------------------
+# 3. send_voice_message Safety (dry_run, Policy, Speech TTS, send_message delegation)
+# ----------------------------------------------------------------------
+
+
+def test_send_voice_message_dry_run_policy_and_speech_synthesis(tmp_path: Path) -> None:
+    store, pol, chat_vault = _make_env(tmp_path)
+    store.upsert_account(
+        auth.AccountProfile(
+            alias="assistant_acct",
+            mode="web",
+            email="assistant@example.com",
+            labels=["assistant"],
+            extra={"auth_source": "twin_bridge", "browser": "chrome", "chrome_profile_directory": "Profile 2"},
+        ),
+        make_default=True,
+    )
+    chat_vault.upsert_space(
+        "assistant_acct",
+        {"space_id": "spaces/AAAA_TEST_123", "display_name": "Team Room", "space_type": "SPACE"},
+        account_email="assistant@example.com",
+    )
+
+    client = GoogleChatClient(store=store, policy=pol, vault=chat_vault, allow_daemon_proxy=False)
+
+    # 1. Default dry_run=True preview resolves friendly label -> full @-email account_hint
+    preview = client.send_voice_message(
+        "spaces/AAAA_TEST_123",
+        text="Hello from local voice test!",
+        voice_profile="studio-voice",
+        account="assistant",
+    )
+    assert preview["dry_run"] is True
+    assert preview["account"] == "assistant_acct"
+    assert preview["account_hint"] == "assistant@example.com"
+    assert preview["audio_source"] == "roshi_speech_tts"
+    assert preview["voice_profile"] == "studio-voice"
+
+    # 2. Privacy policy blocks ignored space
+    pol.add_ignore("spaces", "spaces/AAAA_TEST_123")
+    with pytest.raises(PermissionError):
+        client.send_voice_message("spaces/AAAA_TEST_123", text="Blocked", account="assistant", dry_run=True)
+    pol.remove_ignore("spaces", "spaces/AAAA_TEST_123", allow_when_locked=True)
+
+    # 3. send_message(..., voice_message=True) delegates cleanly to send_voice_message
+    delegated = client.send_message(
+        "spaces/AAAA_TEST_123",
+        "Delegated voice test",
+        account="assistant",
+        voice_message=True,
+        voice_profile="studio-voice",
+        dry_run=True,
+    )
+    assert delegated["dry_run"] is True
+    assert delegated["audio_source"] == "roshi_speech_tts"
+
+    # 4. dry_run=False with text calls roshi-speech-mcp /generate (chime='', play=False, mp3)
+    synth_mp3 = tmp_path / "synth.mp3"
+    synth_mp3.write_bytes(b"ID3" + (b"\x01" * 512))
+    captured_req: dict[str, Any] = {}
+
+    class _FakeResp:
+        def __enter__(self) -> "_FakeResp":
+            return self
+        def __exit__(self, *_a: Any) -> None:
+            pass
+        def read(self) -> bytes:
+            return json.dumps({
+                "path": str(synth_mp3),
+                "duration_seconds": 3.4,
+                "size_bytes": synth_mp3.stat().st_size,
+                "engine": "magpie",
+            }).encode("utf-8")
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: float = 0) -> _FakeResp:
+            captured_req["url"] = req.full_url
+            captured_req["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp()
+
+    with (
+        mock.patch.object(voice_web, "_loopback_opener", return_value=_FakeOpener()),
+        mock.patch.object(
+            client,
+            "_web_send_voice_message",
+            return_value={"dry_run": False, "status": "sent_voice_via_web", "space_id": "spaces/AAAA_TEST_123"},
+        ) as mock_web_send,
+    ):
+        sent = client.send_voice_message(
+            "spaces/AAAA_TEST_123",
+            text="Synthesize this clip",
+            voice_profile="studio-voice",
+            account="assistant",
+            dry_run=False,
+        )
+        assert sent["status"] == "sent_voice_via_web"
+        assert captured_req["url"].endswith("/generate")
+        assert captured_req["body"]["chime"] == ""
+        assert captured_req["body"]["play"] is False
+        assert captured_req["body"]["audio_format"] == "mp3"
+        assert captured_req["body"]["voice_profile"] == "studio-voice"
+        mock_web_send.assert_called_once()
+
+
+# ----------------------------------------------------------------------
+# 4. Wiz ClipboardEvent('paste') Send & space_id URL Guard
+# ----------------------------------------------------------------------
+
+
+def test_web_send_message_refuses_wrong_space_url_guard(tmp_path: Path) -> None:
+    store, pol, chat_vault = _make_env(tmp_path)
+    prof = store.upsert_account(
+        auth.AccountProfile(
+            alias="user_web",
+            mode="web",
+            email="user@example.com",
+            extra={"auth_source": "twin_bridge", "browser": "chrome"},
+        ),
+        make_default=True,
+    )
+    chat_vault.upsert_space(
+        "user_web",
+        {
+            "space_id": "spaces/TARGET_SPACE_99",
+            "display_name": "Target Space",
+            "space_type": "DIRECT_MESSAGE",
+            "web_group_id": "dm/TARGET_SPACE_99",
+        },
+        account_email="user@example.com",
+    )
+
+    fake_page = mock.MagicMock()
+    fake_page.url = "https://chat.google.com/u/0/app/chat/WRONG_OTHER_SPACE"
+    fake_page.evaluate.return_value = "https://chat.google.com/u/0/app/chat/WRONG_OTHER_SPACE"
+    fake_page.locator.return_value.first.count.return_value = 0
+
+    fake_ctx = mock.MagicMock()
+    fake_ctx.cookies.return_value = [{"name": "SAPISID", "value": "tok", "domain": ".google.com", "path": "/"}]
+
+    mock_bridge = mock.MagicMock()
+    mock_bridge.run_on_live_tab.side_effect = lambda _b, cb, **_kw: cb(fake_ctx, fake_page, "twin_bridge")
+
+    client = GoogleChatClient(
+        store=store,
+        policy=pol,
+        vault=chat_vault,
+        cdp_bridge=mock_bridge,
+        allow_daemon_proxy=False,
+    )
+
+    with pytest.raises(RuntimeError, match="does not match target space"):
+        client._web_send_message_once(prof, "spaces/TARGET_SPACE_99", "Never send to wrong room")
+    # Ensure keyboard.press('Enter') was NEVER invoked!
+    fake_page.keyboard.press.assert_not_called()
+
+
+# ----------------------------------------------------------------------
+# 5. Untranscribed Incoming Voice Message Capture & Cookie Download
+# ----------------------------------------------------------------------
+
+
+def test_select_voice_download_url_prefers_new_get_attachment_url() -> None:
+    pre = {
+        "https://chat.google.com/api/get_attachment_url?url_type=DOWNLOAD_URL&content_type=audio%2Fmpeg&id=old_clip",
+    }
+    captured = [
+        "https://chat.google.com/api/get_attachment_url?url_type=DOWNLOAD_URL&content_type=audio%2Fmpeg&id=new_clip",
+    ]
+    perf = [
+        "https://chat.google.com/api/get_attachment_url?url_type=DOWNLOAD_URL&content_type=audio%2Fmpeg&id=old_clip",
+        "https://chat.google.com/static/ping.mp3",
+    ]
+    chosen = voice_web.select_voice_download_url(
+        captured,
+        perf,
+        [],
+        pre_existing_urls=pre,
+    )
+    assert chosen == captured[0]
+
+
+def test_capture_and_download_voice_on_page_restores_hooks_and_saves_vault(tmp_path: Path) -> None:
+    store, pol, chat_vault = _make_env(tmp_path)
+    prof = store.upsert_account(
+        auth.AccountProfile(
+            alias="user_web",
+            mode="web",
+            email="user@example.com",
+            extra={"auth_source": "twin_bridge", "browser": "chrome"},
+        ),
+        make_default=True,
+    )
+    chat_vault.upsert_space(
+        "user_web",
+        {
+            "space_id": "spaces/VOICE_ROOM_1",
+            "display_name": "Voice Room",
+            "space_type": "DIRECT_MESSAGE",
+            "web_group_id": "dm/VOICE_ROOM_1",
+        },
+        account_email="user@example.com",
+    )
+
+    fake_audio_bytes = b"ID3" + (b"\xAB" * 2048)
+    hooks_restored = {"ok": False}
+
+    class _FakeAudioPage:
+        url = "https://chat.google.com/u/0/app/dm/VOICE_ROOM_1"
+
+        def __init__(self) -> None:
+            self.client = mock.MagicMock()
+            self.client.get_cookies.return_value = [
+                {"name": "SAPISID", "value": "cookie_val", "domain": ".google.com", "path": "/", "secure": True}
+            ]
+
+        def locator(self, _sel: str) -> Any:
+            m = mock.MagicMock()
+            m.first.count.return_value = 0
+            return m
+
+        def goto(self, _u: str, **_kw: Any) -> None:
+            pass
+
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+        def evaluate(self, script: str, arg: Any = None) -> Any:
+            if "location.href" in script:
+                return self.url
+            if "window.__roshiOrigPlay" in script and "window.__roshiOrigPlay = null" in script:
+                hooks_restored["ok"] = True
+                return {"restored": True}
+            if "window.__roshiOrigPlay" in script:
+                return {"clicked": True, "playCount": 2, "clickedIndex": 1, "prePerf": []}
+            if "getEntriesByType" in script:
+                return {
+                    "captured": [
+                        "https://chat.google.com/api/get_attachment_url?url_type=DOWNLOAD_URL&content_type=audio%2Fmpeg&id=clip42"
+                    ],
+                    "perf": [],
+                    "audios": [],
+                }
+            return None
+
+    fake_page = _FakeAudioPage()
+    fake_ctx = mock.MagicMock()
+    fake_ctx.cookies.return_value = [
+        {"name": "SAPISID", "value": "cookie_val", "domain": ".google.com", "path": "/"}
+    ]
+
+    mock_bridge = mock.MagicMock()
+    mock_bridge.run_on_live_tab.side_effect = lambda _b, cb, **_kw: cb(fake_ctx, fake_page, "twin_bridge")
+
+    client = GoogleChatClient(
+        store=store,
+        policy=pol,
+        vault=chat_vault,
+        cdp_bridge=mock_bridge,
+        allow_daemon_proxy=False,
+    )
+
+    out_copy = tmp_path / "downloads" / "captured.mp3"
+    with mock.patch.object(
+        voice_web,
+        "download_authenticated_audio",
+        return_value=(fake_audio_bytes, "audio/mpeg", ".mp3"),
+    ) as mock_dl:
+        res = client.download_voice_message(
+            "spaces/VOICE_ROOM_1",
+            account="user_web",
+            play_index=-1,
+            output_path=out_copy,
+        )
+
+    assert res["status"] == "downloaded"
+    assert hooks_restored["ok"] is True
+    assert out_copy.is_file()
+    assert out_copy.read_bytes() == fake_audio_bytes
+    assert Path(res["vault_path"]).is_file()
+    assert len(res["sha256"]) == 64
+    mock_dl.assert_called_once()
+    assert "get_attachment_url" in mock_dl.call_args[0][0]
+
+
+# ----------------------------------------------------------------------
+# 6. Multi-Profile `@`-Email account_hint & Non-Collision Guarantee
+# ----------------------------------------------------------------------
+
+
+def test_resolve_account_hint_always_prefers_full_email_from_label() -> None:
+    prof = auth.AccountProfile(
+        alias="work_friendly",
+        mode="web",
+        email="work.user@example.com",
+        labels=["work", "primary"],
+    )
+    assert auth.resolve_account_hint(prof, fallback="work") == "work.user@example.com"
+    assert GoogleChatClient._account_hint_for(prof) == "work.user@example.com"
+
+    # Also resolves from profile.extra if profile.email was left blank
+    prof_extra = auth.AccountProfile(
+        alias="secondary",
+        mode="web",
+        email="",
+        extra={"profile_email": "secondary@example.com"},
+    )
+    assert auth.resolve_account_hint(prof_extra, fallback="secondary") == "secondary@example.com"
+
+
+def test_match_session_does_not_collide_when_different_email_is_open() -> None:
+    sessions = [
+        {
+            "session_id": "sess_default",
+            "browser": "chrome",
+            "profile_directory": "Default",
+            "profile_email": "default.user@example.com",
+            "sse_connected": True,
+            "paused": False,
+        },
+        {
+            "session_id": "sess_alt",
+            "browser": "chrome",
+            "profile_directory": "Profile 2",
+            "profile_email": "alt.user@example.com",
+            "sse_connected": True,
+            "paused": False,
+        },
+    ]
+
+    # Exact @-email match picks the exact Chrome profile
+    m_alt = twin_bridge_client._match_session(
+        sessions,
+        browser_id="chrome",
+        account_hint="alt.user@example.com",
+    )
+    assert m_alt is not None
+    assert m_alt["session_id"] == "sess_alt"
+
+    # Unknown @-email NEVER collides with default.user@example.com's open Chrome profile!
+    m_missing = twin_bridge_client._match_session(
+        sessions,
+        browser_id="chrome",
+        account_hint="third.user@example.com",
+    )
+    assert m_missing is None
+
+
+# ----------------------------------------------------------------------
+# 7. CLI Parser Parity
+# ----------------------------------------------------------------------
+
+
+def test_cli_parser_voice_commands() -> None:
+    parser = cli.build_parser()
+
+    args_sv = parser.parse_args(
+        ["send-voice", "spaces/AAAA_TEST_123", "--text", "Hello world", "--voice-profile", "studio", "--account", "work", "--dry-run"]
+    )
+    assert args_sv.cmd == "send-voice"
+    assert args_sv.space == "spaces/AAAA_TEST_123"
+    assert args_sv.text == "Hello world"
+    assert args_sv.voice_profile == "studio"
+    assert args_sv.dry_run is True
+
+    args_dv = parser.parse_args(
+        ["download-voice", "spaces/AAAA_TEST_123", "--index", "-1", "--output", "out.mp3", "--account", "work"]
+    )
+    assert args_dv.cmd == "download-voice"
+    assert args_dv.play_index == -1
+    assert args_dv.output == "out.mp3"
+
+    args_send_voice = parser.parse_args(
+        ["send", "spaces/AAAA_TEST_123", "Spoken text", "--voice", "--voice-profile", "studio", "--dry-run"]
+    )
+    assert args_send_voice.cmd == "send"
+    assert args_send_voice.voice is True
+    assert args_send_voice.voice_profile == "studio"

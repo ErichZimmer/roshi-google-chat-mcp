@@ -1,0 +1,942 @@
+"""Google Chat Web UI helpers for native voice messages, Wiz paste-send, and voice downloads.
+
+Provides:
+1. Native inline voice message injection via CDP `Runtime.evaluate(..., userGesture=True)`:
+   - 1ms real `getUserMedia({audio: true})` prime + immediate `.stop()` so Chrome unlocks
+     `enumerateDevices()` labels/deviceIds on freshly loaded tabs without capturing room audio.
+   - Pure Web Audio `MediaStreamAudioDestinationNode` + ultra-quiet keepalive oscillator.
+   - Safe chunked base64 staging (plus optional ffmpeg compression) to stay well below
+     Chrome Native Messaging's 1 MB message payload cap.
+   - Structured `microphone_permission_required` handling and guaranteed `finally` cleanup.
+2. Auto-synthesis via `roshi-speech-mcp` local HTTP daemon (`/generate`) when text is supplied.
+3. Reliable Wiz compose-box text sending via native `ClipboardEvent('paste')` + `space_id` URL guard.
+4. Silent muted capture and cookie-authenticated download of untranscribed incoming voice messages.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.cookiejar
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+CHROME_NATIVE_MSG_SAFE_B64_LIMIT = 650_000
+VOICE_B64_CHUNK_SIZE = 400_000
+MAX_VOICE_DURATION_SECONDS = 185.0
+DEFAULT_SPEECH_API_URL = "http://127.0.0.1:8765"
+
+
+def _loopback_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def infer_audio_extension(content_type: str) -> str:
+    """Map an HTTP Content-Type header to an audio file extension."""
+    ct = (content_type or "").lower()
+    if "webm" in ct:
+        return ".webm"
+    if "ogg" in ct or "opus" in ct:
+        return ".ogg"
+    if "mp4" in ct or "m4a" in ct or "aac" in ct:
+        return ".m4a"
+    if "wav" in ct:
+        return ".wav"
+    if "flac" in ct:
+        return ".flac"
+    return ".mp3"
+
+
+def synthesize_speech_for_voice_message(
+    text: str,
+    *,
+    voice_profile: str | None = None,
+    speech_api_url: str | None = None,
+    timeout: float = 90.0,
+) -> dict[str, Any]:
+    """Synthesize spoken audio locally via `roshi-speech-mcp`'s `/generate` HTTP endpoint."""
+    clean_text = (text or "").strip()
+    if not clean_text:
+        raise ValueError("Provide non-empty `text` to synthesize a voice message.")
+
+    base = (
+        speech_api_url
+        or os.environ.get("ROSHI_SPEECH_URL")
+        or DEFAULT_SPEECH_API_URL
+    ).strip().rstrip("/")
+    url = f"{base}/generate"
+
+    payload: dict[str, Any] = {
+        "text": clean_text,
+        "audio_format": "mp3",
+        "format": "mp3",
+        "chime": "",
+        "play": False,
+        "wait": False,
+    }
+    if voice_profile and voice_profile.strip():
+        payload["voice_profile"] = voice_profile.strip()
+
+    headers = {"Content-Type": "application/json"}
+    token = (os.environ.get("ROSHI_SPEECH_DAEMON_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with _loopback_opener().open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(
+            f"Roshi Speech synthesis at {url} failed (HTTP {exc.code}): {detail}"
+        ) from exc
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(
+            f"Roshi Speech local daemon is unreachable at {base} ({exc}). "
+            "Start Roshi's Speech MCP trigger daemon (`manage_trigger_daemon(action='start')` / "
+            "https://roshi.speech.local/) or pass an existing `audio_path` directly."
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise RuntimeError("Unexpected non-JSON-object response from Roshi Speech `/generate`.")
+    out_path_raw = str(data.get("path") or data.get("output_path") or "").strip()
+    if not out_path_raw:
+        raise RuntimeError(f"Roshi Speech `/generate` did not return an audio file path: {data!r}")
+    out_path = Path(out_path_raw)
+    if not out_path.is_file():
+        raise FileNotFoundError(f"Synthesized audio file does not exist: {out_path}")
+
+    return {
+        "audio_path": str(out_path),
+        "duration_seconds": float(data.get("duration_seconds") or 0.0),
+        "size_bytes": int(data.get("size_bytes") or out_path.stat().st_size),
+        "engine": str(data.get("engine") or ""),
+        "voice_profile": voice_profile or str(data.get("voice_profile") or ""),
+    }
+
+
+def compress_audio_with_ffmpeg(audio_path: Path) -> Path | None:
+    """Transcode audio to compact mono 22.05 kHz / 64 kbps MP3 in a temp file if ffmpeg is available."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+    fd, tmp_name = tempfile.mkstemp(prefix="roshi_gchat_voice_", suffix=".mp3")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(audio_path),
+                "-ac",
+                "1",
+                "-ar",
+                "22050",
+                "-b:a",
+                "64k",
+                "-f",
+                "mp3",
+                str(tmp_path),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+            return tmp_path
+    except Exception:
+        pass
+    try:
+        tmp_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return None
+
+
+def prepare_voice_audio_payload(
+    audio_path: Path | str,
+    *,
+    max_single_b64_bytes: int = CHROME_NATIVE_MSG_SAFE_B64_LIMIT,
+    chunk_b64_size: int = VOICE_B64_CHUNK_SIZE,
+    allow_ffmpeg_compress: bool = True,
+) -> dict[str, Any]:
+    """Read, optionally compress, and chunk base64 audio so no Native Messaging frame nears 1 MB."""
+    src = Path(audio_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Voice audio file not found: {src}")
+    raw = src.read_bytes()
+    if not raw:
+        raise ValueError(f"Voice audio file is empty: {src}")
+
+    effective_bytes = raw
+    compressed = False
+    temp_path: Path | None = None
+    est_b64 = ((len(raw) + 2) // 3) * 4
+
+    if est_b64 > max_single_b64_bytes and allow_ffmpeg_compress:
+        cand = compress_audio_with_ffmpeg(src)
+        if cand is not None:
+            comp_bytes = cand.read_bytes()
+            if comp_bytes and len(comp_bytes) < len(raw):
+                effective_bytes = comp_bytes
+                compressed = True
+                temp_path = cand
+            else:
+                try:
+                    cand.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    b64 = base64.b64encode(effective_bytes).decode("ascii")
+    step = max(64_000, min(int(chunk_b64_size), int(max_single_b64_bytes)))
+    if len(b64) <= max_single_b64_bytes:
+        chunks = [b64]
+    else:
+        chunks = [b64[i : i + step] for i in range(0, len(b64), step)]
+
+    return {
+        "source_path": str(src),
+        "raw_bytes": len(raw),
+        "payload_bytes": len(effective_bytes),
+        "total_b64_bytes": len(b64),
+        "chunks": chunks,
+        "chunk_count": len(chunks),
+        "compressed": compressed,
+        "temp_path": temp_path,
+    }
+
+
+def eval_with_user_gesture(page: Any, expression: str, *, timeout: float = 45.0) -> Any:
+    """Evaluate an async JS expression with CDP `userGesture=True` (needed for AudioContext/gUM)."""
+    # TWiN's Bridge page: dispatch CDP Runtime.evaluate directly with userGesture=True
+    if hasattr(page, "client") and hasattr(page, "tab_id"):
+        if hasattr(page, "_debugger_attached"):
+            page._debugger_attached = True
+        res = page.client.dispatch(
+            "cdp.command",
+            {
+                "tabId": page.tab_id,
+                "method": "Runtime.evaluate",
+                "params": {
+                    "expression": expression,
+                    "awaitPromise": True,
+                    "userGesture": True,
+                    "returnByValue": True,
+                },
+            },
+            timeout=timeout,
+        )
+        if isinstance(res, dict):
+            if res.get("exceptionDetails"):
+                desc = (
+                    ((res["exceptionDetails"].get("exception") or {}).get("description"))
+                    or res["exceptionDetails"].get("text")
+                    or "JavaScript exception during Runtime.evaluate"
+                )
+                raise RuntimeError(str(desc))
+            if isinstance(res.get("result"), dict) and "value" in res["result"]:
+                return res["result"]["value"]
+            if "value" in res:
+                return res["value"]
+        return res
+
+    # Playwright live CDP page: use page.context.new_cdp_session(page)
+    ctx = getattr(page, "context", None)
+    if ctx is not None and hasattr(ctx, "new_cdp_session"):
+        cdp = ctx.new_cdp_session(page)
+        try:
+            res = cdp.send(
+                "Runtime.evaluate",
+                {
+                    "expression": expression,
+                    "awaitPromise": True,
+                    "userGesture": True,
+                    "returnByValue": True,
+                },
+            )
+            if isinstance(res, dict):
+                if res.get("exceptionDetails"):
+                    desc = (
+                        ((res["exceptionDetails"].get("exception") or {}).get("description"))
+                        or res["exceptionDetails"].get("text")
+                        or "JavaScript exception during Runtime.evaluate"
+                    )
+                    raise RuntimeError(str(desc))
+                if isinstance(res.get("result"), dict) and "value" in res["result"]:
+                    return res["result"]["value"]
+            return res
+        finally:
+            try:
+                cdp.detach()
+            except Exception:
+                pass
+
+    # Fallback for test doubles / non-CDP pages
+    return page.evaluate(f"() => ({expression})")
+
+
+def build_voice_prime_and_hook_js(
+    space_slug: str,
+    *,
+    inline_b64: str | None = None,
+    max_duration_seconds: float = MAX_VOICE_DURATION_SECONDS,
+) -> str:
+    """Build the CDP userGesture JS expression that primes real gUM, hooks Web Audio, and opens the recorder."""
+    slug_json = json.dumps(space_slug)
+    b64_expr = json.dumps(inline_b64) if inline_b64 is not None else "(window.__roshiVoiceChunks || []).join('')"
+    max_dur = float(max_duration_seconds)
+    return f"""(async () => {{
+  const expectedSlug = {slug_json};
+  if (expectedSlug && !String(location.href || '').includes(expectedSlug)) {{
+    return {{ok: false, reason: 'wrong_space_url', url: String(location.href || '')}};
+  }}
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {{
+    return {{ok: false, reason: 'media_devices_unavailable'}};
+  }}
+
+  const realGum = window.__roshiRealGum || navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  window.__roshiRealGum = realGum;
+
+  // 1ms real getUserMedia() prime -> immediate .stop() so Chrome unlocks enumerateDevices()
+  // labels/deviceIds on freshly loaded tabs (zero room audio is ever recorded).
+  let primedLabel = '';
+  let primedDevId = 'default';
+  try {{
+    const prime = await realGum({{audio: true, video: false}});
+    const pt = prime.getAudioTracks()[0];
+    if (pt) {{
+      primedLabel = pt.label || '';
+      primedDevId = (pt.getSettings && pt.getSettings().deviceId) || 'default';
+    }}
+    prime.getTracks().forEach(t => t.stop());
+  }} catch (e) {{
+    return {{
+      ok: false,
+      reason: 'microphone_permission_required',
+      err: String(e),
+      errName: (e && e.name) ? String(e.name) : ''
+    }};
+  }}
+
+  const b64 = {b64_expr};
+  if (!b64) {{
+    return {{ok: false, reason: 'empty_audio_payload'}};
+  }}
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+
+  const ctx = new (window.AudioContext || window.webkitAudioContext)({{sampleRate: 48000}});
+  await ctx.resume();
+  const decoded = await ctx.decodeAudioData(bytes.buffer.slice(0));
+  if (decoded.duration > {max_dur}) {{
+    try {{ await ctx.close(); }} catch (e) {{}}
+    return {{ok: false, reason: 'audio_too_long', duration: decoded.duration}};
+  }}
+
+  const dest = ctx.createMediaStreamDestination();
+  const osc = ctx.createOscillator();
+  const g = ctx.createGain();
+  g.gain.value = 0.00001;
+  osc.connect(g);
+  g.connect(dest);
+  osc.start();
+
+  window.__roshiNativeVoice = {{ctx, decoded, dest, osc, gumCalls: 0, done: false}};
+
+  navigator.mediaDevices.getUserMedia = async (constraints) => {{
+    window.__roshiNativeVoice.gumCalls++;
+    if (ctx.state === 'suspended') await ctx.resume();
+    const reqDev = constraints && constraints.audio && constraints.audio.deviceId;
+    const devId = typeof reqDev === 'string'
+      ? reqDev
+      : (reqDev && (reqDev.exact || reqDev.ideal)) || primedDevId;
+    const track = dest.stream.getAudioTracks()[0];
+    try {{
+      Object.defineProperty(track, 'label', {{
+        get: () => primedLabel || 'Roshi Studio Microphone',
+        configurable: true
+      }});
+      const origGS = track.getSettings.bind(track);
+      track.getSettings = () => Object.assign(origGS(), {{
+        deviceId: devId,
+        sampleRate: 48000,
+        channelCount: 1
+      }});
+    }} catch (e) {{}}
+    return dest.stream;
+  }};
+
+  const micBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b =>
+    /Add voice message/i.test(b.getAttribute('aria-label') || b.innerText || '') &&
+    b.getBoundingClientRect().width > 0
+  );
+  if (!micBtn) {{
+    return {{ok: false, reason: 'no_mic_btn'}};
+  }}
+  micBtn.click();
+  return {{
+    ok: true,
+    ctxState: ctx.state,
+    duration: decoded.duration,
+    primedLabel,
+    primedDevId
+  }};
+}})()"""
+
+
+VOICE_RESTORE_JS = """() => {
+  try {
+    if (window.__roshiRealGum && navigator.mediaDevices) {
+      navigator.mediaDevices.getUserMedia = window.__roshiRealGum;
+    }
+  } catch (e) {}
+  try {
+    if (window.__roshiNativeVoice && window.__roshiNativeVoice.osc) {
+      window.__roshiNativeVoice.osc.stop();
+    }
+  } catch (e) {}
+  try {
+    if (window.__roshiNativeVoice && window.__roshiNativeVoice.ctx) {
+      window.__roshiNativeVoice.ctx.close();
+    }
+  } catch (e) {}
+  window.__roshiNativeVoice = null;
+  window.__roshiVoiceChunks = [];
+  return {restored: true};
+}"""
+
+
+def build_clipboard_paste_js() -> str:
+    """Return a Playwright/Bridge arrow function that pastes text via native ClipboardEvent('paste')."""
+    return """(payload) => {
+  const expectedSlug = payload && payload.slug ? String(payload.slug) : '';
+  const msg = payload && payload.text ? String(payload.text) : '';
+  const href = String(location.href || '');
+  if (expectedSlug && !href.includes(expectedSlug)) {
+    return {ok: false, reason: 'wrong_space_url', url: href};
+  }
+  const boxes = Array.from(document.querySelectorAll('[role="textbox"][contenteditable="true"]'))
+    .filter(el => el.getBoundingClientRect && el.getBoundingClientRect().width > 0);
+  const box = boxes.length
+    ? boxes[boxes.length - 1]
+    : document.querySelector('[role="textbox"][contenteditable="true"]');
+  if (!box) return {ok: false, reason: 'no_box', url: href};
+  box.focus();
+  try {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', msg);
+    const evt = new ClipboardEvent('paste', {
+      clipboardData: dt,
+      bubbles: true,
+      cancelable: true
+    });
+    box.dispatchEvent(evt);
+  } catch (e) {
+    return {ok: false, reason: 'paste_exception', err: String(e), url: href};
+  }
+  return {
+    ok: true,
+    len: (box.innerText || box.textContent || '').trim().length,
+    url: href
+  };
+}"""
+
+
+CLICK_SEND_BUTTON_JS = """() => {
+  const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(x =>
+    /Send message/i.test((x.getAttribute('aria-label') || '') + ' ' + (x.innerText || '')) &&
+    x.getBoundingClientRect && x.getBoundingClientRect().width > 0
+  );
+  const b = btns.length ? btns[btns.length - 1] : null;
+  if (!b) return {found: false, clicked: false, wasDisabled: true};
+  const wasDis = Boolean(b.disabled || b.getAttribute('aria-disabled') === 'true');
+  if (!wasDis) b.click();
+  return {found: true, clicked: !wasDis, wasDisabled: wasDis};
+}"""
+
+
+CHECK_COMPOSE_CLEARED_JS = """() => {
+  const boxes = Array.from(document.querySelectorAll('[role="textbox"][contenteditable="true"]'))
+    .filter(el => el.getBoundingClientRect && el.getBoundingClientRect().width > 0);
+  const box = boxes.length
+    ? boxes[boxes.length - 1]
+    : document.querySelector('[role="textbox"][contenteditable="true"]');
+  if (!box) return {found: false, cleared: true, len: 0};
+  const len = (box.innerText || box.textContent || '').trim().length;
+  return {found: true, cleared: len === 0, len};
+}"""
+
+
+def microphone_permission_error_payload(
+    *,
+    account: str,
+    space_id: str,
+    space_name: str,
+    detail: str = "",
+) -> dict[str, Any]:
+    """Build a structured actionable error payload when Chrome lacks mic permission on chat.google.com."""
+    return {
+        "dry_run": False,
+        "status": "microphone_permission_required",
+        "account": account,
+        "space_id": space_id,
+        "space_name": space_name,
+        "error": (
+            "One-time microphone permission is required on https://chat.google.com in this Chrome profile "
+            "so Google Chat enables its Audio Recording Dialog. Open https://chat.google.com in that Chrome "
+            "profile, click the 'Add voice message' microphone icon once, click 'Allow' in Chrome's prompt, "
+            "and retry."
+        ),
+        "detail": detail,
+        "action_required": "grant_chrome_mic_permission_once",
+    }
+
+
+def send_native_voice_on_page(
+    page: Any,
+    space_slug: str,
+    audio_path: Path | str,
+    *,
+    account: str,
+    space_id: str,
+    space_name: str,
+    max_single_b64_bytes: int = CHROME_NATIVE_MSG_SAFE_B64_LIMIT,
+    chunk_b64_size: int = VOICE_B64_CHUNK_SIZE,
+    allow_ffmpeg_compress: bool = True,
+) -> dict[str, Any]:
+    """Inject, record, stop, and send a native Google Chat inline voice message on an open space tab."""
+    prep = prepare_voice_audio_payload(
+        audio_path,
+        max_single_b64_bytes=max_single_b64_bytes,
+        chunk_b64_size=chunk_b64_size,
+        allow_ffmpeg_compress=allow_ffmpeg_compress,
+    )
+    temp_path: Path | None = prep.get("temp_path")
+    chunks: list[str] = prep["chunks"]
+
+    try:
+        # Close any stale Audio Recording Dialog first
+        try:
+            page.evaluate(
+                "() => document.querySelector('[aria-label=\"Audio Recording Dialog\"] button[aria-label=\"Close\"]')?.click()"
+            )
+            page.wait_for_timeout(400)
+        except Exception:
+            pass
+
+        # Stage chunks sequentially if audio exceeds single-frame Native Messaging safe cap
+        inline_b64: str | None = chunks[0] if len(chunks) == 1 else None
+        if inline_b64 is None:
+            page.evaluate("() => { window.__roshiVoiceChunks = []; return true; }")
+            for chunk in chunks:
+                page.evaluate("(c) => { window.__roshiVoiceChunks.push(c); return window.__roshiVoiceChunks.length; }", chunk)
+
+        expr = build_voice_prime_and_hook_js(space_slug, inline_b64=inline_b64)
+        setup_res = eval_with_user_gesture(page, expr, timeout=60.0) or {}
+        if not isinstance(setup_res, dict) or not setup_res.get("ok"):
+            reason = str((setup_res or {}).get("reason") or "setup_failed")
+            if reason == "microphone_permission_required":
+                return microphone_permission_error_payload(
+                    account=account,
+                    space_id=space_id,
+                    space_name=space_name,
+                    detail=str((setup_res or {}).get("err") or ""),
+                )
+            if reason == "wrong_space_url":
+                raise RuntimeError(
+                    f"Refusing to send voice message: active tab URL {(setup_res or {}).get('url')!r} "
+                    f"does not match target space {space_id!r}."
+                )
+            if reason == "audio_too_long":
+                dur = float((setup_res or {}).get("duration") or 0.0)
+                raise ValueError(
+                    f"Audio clip is {dur:.1f}s, exceeding Google Chat's ~3 minute voice message limit."
+                )
+            if reason == "no_mic_btn":
+                raise RuntimeError(
+                    "Could not find the 'Add voice message' button in the active Google Chat compose bar."
+                )
+            raise RuntimeError(f"Failed to initialize Google Chat voice recorder: {setup_res!r}")
+
+        duration_sec = float(setup_res.get("duration") or 0.0)
+
+        # Wait up to 8s for Audio Recording Dialog -> enabled 'Start recording' button
+        started = False
+        last_dlg_text = ""
+        for _ in range(16):
+            dlg = page.evaluate(
+                """() => {
+                  const d = document.querySelector('[aria-label="Audio Recording Dialog"]');
+                  if (!d) return {hasDialog: false, clicked: false, text: '', recordingDisabled: false};
+                  const txt = String(d.innerText || '');
+                  const btns = Array.from(d.querySelectorAll('button, [role="button"]'));
+                  const startB = btns.find(x => {
+                    const aria = (x.getAttribute('aria-label') || '') + ' ' + (x.innerText || '');
+                    return /Start recording/i.test(aria) && !/disabled/i.test(aria) && !x.disabled && x.getAttribute('aria-disabled') !== 'true';
+                  });
+                  if (startB) {
+                    startB.click();
+                    return {hasDialog: true, clicked: true, text: txt, recordingDisabled: false};
+                  }
+                  const recDisabled = /Recording disabled/i.test(txt) || btns.some(x => /Recording disabled/i.test(x.getAttribute('aria-label') || ''));
+                  return {hasDialog: true, clicked: false, text: txt, recordingDisabled: recDisabled};
+                }"""
+            ) or {}
+            if isinstance(dlg, dict):
+                last_dlg_text = str(dlg.get("text") or "")
+                if dlg.get("clicked"):
+                    started = True
+                    break
+            page.wait_for_timeout(500)
+
+        if not started:
+            if "recording disabled" in last_dlg_text.lower():
+                return microphone_permission_error_payload(
+                    account=account,
+                    space_id=space_id,
+                    space_name=space_name,
+                    detail="Audio Recording Dialog showed 'Recording disabled'.",
+                )
+            raise RuntimeError(
+                f"Audio Recording Dialog did not expose an enabled 'Start recording' button (dialog text: {last_dlg_text[:200]!r})."
+            )
+
+        # Wait for countdown (if any) until 'Stop recording' appears
+        for _ in range(25):
+            has_stop = page.evaluate(
+                """() => {
+                  const d = document.querySelector('[aria-label="Audio Recording Dialog"]');
+                  if (!d) return false;
+                  const btns = Array.from(d.querySelectorAll('button, [role="button"]'));
+                  return btns.some(b => /Stop recording|Stop|Pause|Finish/i.test(b.getAttribute('aria-label') || '') && !b.disabled);
+                }"""
+            )
+            if has_stop:
+                break
+            page.wait_for_timeout(250)
+
+        # Play decoded buffer into the live MediaStreamAudioDestinationNode
+        play_res = page.evaluate(
+            """() => {
+              const s = window.__roshiNativeVoice;
+              if (!s || !s.ctx || !s.decoded || !s.dest) return {started: false};
+              const src = s.ctx.createBufferSource();
+              src.buffer = s.decoded;
+              src.connect(s.dest);
+              src.onended = () => { s.done = true; };
+              src.start(s.ctx.currentTime + 0.15);
+              return {started: true, dur: s.decoded.duration};
+            }"""
+        ) or {}
+        if not isinstance(play_res, dict) or not play_res.get("started"):
+            raise RuntimeError("Failed to start Web Audio playback into MediaStreamDestination.")
+
+        play_dur = float(play_res.get("dur") or duration_sec or 1.0)
+        time.sleep(play_dur + 0.8)
+
+        # Click 'Stop recording'
+        stop_res = page.evaluate(
+            """() => {
+              const d = document.querySelector('[aria-label="Audio Recording Dialog"]');
+              if (!d) return {stopped: false};
+              const stopB = Array.from(d.querySelectorAll('button, [role="button"]')).find(b =>
+                /Stop recording|Stop|Finish|Done/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')) && !b.disabled
+              );
+              if (stopB) {
+                stopB.click();
+                return {stopped: true};
+              }
+              return {stopped: false};
+            }"""
+        ) or {}
+        if not isinstance(stop_res, dict) or not stop_res.get("stopped"):
+            raise RuntimeError("Failed to click 'Stop recording' in Audio Recording Dialog.")
+
+        # Poll up to 6s for post-stop 'Send' button and click it
+        sent_ok = False
+        for _ in range(12):
+            page.wait_for_timeout(500)
+            send_res = page.evaluate(
+                """() => {
+                  const d = document.querySelector('[aria-label="Audio Recording Dialog"]');
+                  if (!d) return {sent: false, noDialog: true};
+                  const btns = Array.from(d.querySelectorAll('button, [role="button"]'));
+                  let b = btns.find(x =>
+                    /^Send$/i.test((x.innerText || x.getAttribute('aria-label') || '').trim()) &&
+                    !x.disabled && x.getAttribute('aria-disabled') !== 'true'
+                  );
+                  if (!b) {
+                    b = btns.find(x =>
+                      /Send|Attach|Insert/i.test((x.getAttribute('aria-label') || '') + ' ' + (x.innerText || '')) &&
+                      !x.disabled && x.getAttribute('aria-disabled') !== 'true'
+                    );
+                  }
+                  if (b) {
+                    b.click();
+                    return {sent: true, label: (b.innerText || b.getAttribute('aria-label') || '').trim()};
+                  }
+                  return {sent: false};
+                }"""
+            ) or {}
+            if isinstance(send_res, dict) and send_res.get("sent"):
+                sent_ok = True
+                break
+
+        if not sent_ok:
+            raise RuntimeError("Post-recording 'Send' button did not appear or remained disabled in Audio Recording Dialog.")
+
+        page.wait_for_timeout(3000)
+        return {
+            "dry_run": False,
+            "status": "sent_voice_via_web",
+            "account": account,
+            "space_id": space_id,
+            "space_name": space_name,
+            "duration_seconds": round(play_dur, 2),
+            "compressed_for_bridge": bool(prep["compressed"]),
+            "chunk_count": int(prep["chunk_count"]),
+            "payload_b64_bytes": int(prep["total_b64_bytes"]),
+        }
+    finally:
+        try:
+            page.evaluate(VOICE_RESTORE_JS)
+        except Exception:
+            pass
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def select_voice_download_url(
+    captured_urls: list[str] | None,
+    perf_urls: list[str] | None = None,
+    audio_srcs: list[str] | None = None,
+    *,
+    pre_existing_urls: set[str] | list[str] | None = None,
+) -> str | None:
+    """Select the best newly captured authenticated Google Chat voice audio download URL."""
+    seen_before = {str(u) for u in (pre_existing_urls or []) if u}
+    ordered: list[str] = []
+    for bucket in (captured_urls or [], audio_srcs or [], perf_urls or []):
+        for raw in bucket:
+            u = str(raw or "").strip()
+            if u.startswith(("http://", "https://")) and u not in ordered:
+                ordered.append(u)
+
+    if not ordered:
+        return None
+
+    def _score(u: str) -> tuple[int, int, int, int]:
+        low = u.lower()
+        is_new = 1 if u not in seen_before else 0
+        is_download = 1 if ("get_attachment_url" in low and "download_url" in low) else 0
+        is_attachment = 1 if "get_attachment_url" in low else 0
+        is_audio = 1 if any(tok in low for tok in ("audio", "voice", "opus", "webm", "m4a", "mpeg", "mp4")) else 0
+        return (is_new, is_download, is_attachment, is_audio)
+
+    # Prefer highest score; break ties by latest captured occurrence
+    best_idx = 0
+    best_key = (*_score(ordered[0]), 0)
+    for idx, u in enumerate(ordered):
+        key = (*_score(u), idx)
+        if key > best_key:
+            best_key = key
+            best_idx = idx
+    return ordered[best_idx]
+
+
+def download_authenticated_audio(
+    url: str,
+    cookies: list[dict[str, Any]],
+    *,
+    timeout: float = 25.0,
+) -> tuple[bytes, str, str]:
+    """Download an authenticated Google Chat audio attachment using session cookies."""
+    jar = http.cookiejar.CookieJar()
+    for ck in cookies or []:
+        if not isinstance(ck, dict):
+            continue
+        name = str(ck.get("name") or "").strip()
+        dom = str(ck.get("domain") or "").strip()
+        if not name or not dom:
+            continue
+        exp_raw = ck.get("expires")
+        expires = int(exp_raw) if isinstance(exp_raw, (int, float)) and exp_raw > 0 else None
+        c_obj = http.cookiejar.Cookie(
+            version=0,
+            name=name,
+            value=str(ck.get("value") or ""),
+            port=None,
+            port_specified=False,
+            domain=dom,
+            domain_specified=True,
+            domain_initial_dot=dom.startswith("."),
+            path=str(ck.get("path") or "/") or "/",
+            path_specified=True,
+            secure=bool(ck.get("secure", True)),
+            expires=expires,
+            discard=False,
+            comment=None,
+            comment_url=None,
+            rest={},
+            rfc2109=False,
+        )
+        jar.set_cookie(c_obj)
+
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPCookieProcessor(jar),
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with opener.open(req, timeout=timeout) as resp:
+        data = resp.read()
+        ct = str(resp.headers.get("Content-Type") or "audio/mpeg").split(";")[0].strip().lower()
+    if len(data) < 128:
+        raise RuntimeError(f"Downloaded voice attachment was unexpectedly small ({len(data)} bytes, content-type={ct!r}).")
+    return data, ct, infer_audio_extension(ct)
+
+
+VOICE_CAPTURE_HOOK_JS = """(playIndex) => {
+  const prePerf = performance.getEntriesByType('resource').map(r => r.name);
+  window.__roshiCapturedAudioUrls = [];
+  if (!window.__roshiOrigFetch) {
+    window.__roshiOrigFetch = window.fetch;
+    window.fetch = function(input, init) {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      if (/get_attachment_url|attachment|audio|voice|download/i.test(url)) {
+        window.__roshiCapturedAudioUrls.push(url);
+      }
+      return window.__roshiOrigFetch.apply(this, arguments);
+    };
+  }
+  if (!window.__roshiOrigPlay) {
+    window.__roshiOrigPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function() {
+      this.muted = true;
+      if (this.src) window.__roshiCapturedAudioUrls.push(this.src);
+      if (this.currentSrc) window.__roshiCapturedAudioUrls.push(this.currentSrc);
+      setTimeout(() => { try { this.pause(); } catch (e) {} }, 50);
+      return Promise.resolve();
+    };
+  }
+  const plays = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b =>
+    /^Play$/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()) &&
+    b.getBoundingClientRect && b.getBoundingClientRect().width > 0
+  );
+  if (!plays.length) {
+    return {clicked: false, playCount: 0, prePerf};
+  }
+  let idx = Number(playIndex);
+  if (Number.isNaN(idx)) idx = -1;
+  if (idx < 0) idx = plays.length + idx;
+  if (idx < 0 || idx >= plays.length) {
+    return {clicked: false, playCount: plays.length, outOfRange: true, prePerf};
+  }
+  plays[idx].click();
+  return {clicked: true, playCount: plays.length, clickedIndex: idx, prePerf};
+}"""
+
+
+VOICE_CAPTURE_COLLECT_JS = """() => {
+  const perf = performance.getEntriesByType('resource')
+    .map(r => r.name)
+    .filter(u => /get_attachment_url|audio|voice|opus|webm|m4a|mp4|mpeg/i.test(u));
+  const audios = Array.from(document.querySelectorAll('audio'))
+    .map(a => a.src || a.currentSrc)
+    .filter(Boolean);
+  return {
+    captured: window.__roshiCapturedAudioUrls || [],
+    perf: perf.slice(-20),
+    audios
+  };
+}"""
+
+
+VOICE_CAPTURE_RESTORE_JS = """() => {
+  try {
+    if (window.__roshiOrigFetch) {
+      window.fetch = window.__roshiOrigFetch;
+      window.__roshiOrigFetch = null;
+    }
+  } catch (e) {}
+  try {
+    if (window.__roshiOrigPlay) {
+      HTMLMediaElement.prototype.play = window.__roshiOrigPlay;
+      window.__roshiOrigPlay = null;
+    }
+  } catch (e) {}
+  window.__roshiCapturedAudioUrls = [];
+  return {restored: true};
+}"""
+
+
+def capture_and_download_voice_on_page(
+    context: Any,
+    page: Any,
+    *,
+    play_index: int = -1,
+    wait_ms: int = 2500,
+) -> dict[str, Any]:
+    """Silently capture a voice message's authenticated download URL (muted, zero playback) and download bytes."""
+    pre_perf: list[str] = []
+    try:
+        hook_res = page.evaluate(VOICE_CAPTURE_HOOK_JS, int(play_index)) or {}
+        if not isinstance(hook_res, dict) or not hook_res.get("clicked"):
+            count = int((hook_res or {}).get("playCount") or 0)
+            if (hook_res or {}).get("outOfRange"):
+                raise IndexError(f"Voice message play_index={play_index} out of range (found {count} Play buttons).")
+            raise LookupError("No voice message Play buttons found in the active Google Chat space.")
+        pre_perf = list(hook_res.get("prePerf") or [])
+        page.wait_for_timeout(max(500, int(wait_ms)))
+        collected = page.evaluate(VOICE_CAPTURE_COLLECT_JS) or {}
+    finally:
+        try:
+            page.evaluate(VOICE_CAPTURE_RESTORE_JS)
+        except Exception:
+            pass
+
+    target_url = select_voice_download_url(
+        collected.get("captured") if isinstance(collected, dict) else [],
+        collected.get("perf") if isinstance(collected, dict) else [],
+        collected.get("audios") if isinstance(collected, dict) else [],
+        pre_existing_urls=pre_perf,
+    )
+    if not target_url:
+        raise LookupError("Clicked Play on voice message, but no authenticated audio download URL was captured.")
+
+    # Pull fresh cookies from TWiN's Bridge or Playwright BrowserContext
+    if hasattr(page, "client") and hasattr(page.client, "get_cookies"):
+        cookies = page.client.get_cookies(domains=["google.com", "chat.google.com", "googleusercontent.com"])
+    else:
+        cookies = context.cookies(["https://chat.google.com", "https://google.com", "https://googleusercontent.com"])
+
+    data, content_type, ext = download_authenticated_audio(target_url, cookies)
+    parsed = urllib.parse.urlparse(target_url)
+    return {
+        "data": data,
+        "content_type": content_type,
+        "extension": ext,
+        "source_host": parsed.hostname or "chat.google.com",
+        "play_count": int(hook_res.get("playCount") or 0),
+        "clicked_index": int(hook_res.get("clickedIndex") or 0),
+    }

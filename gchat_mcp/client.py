@@ -37,10 +37,20 @@ from .auth import (
     get_valid_bearer_token,
     mask_webhook_url,
     refresh_web_session,
+    resolve_account_hint,
 )
 from .browser_bridge import LiveBrowserUnavailableError, PersistentCDPBridge
 from .policy import PrivacyPolicy
 from .vault import ChatVault, now_iso, parse_rfc3339_to_ms
+from .voice_web import (
+    CHECK_COMPOSE_CLEARED_JS,
+    CLICK_SEND_BUTTON_JS,
+    build_clipboard_paste_js,
+    capture_and_download_voice_on_page,
+    prepare_voice_audio_payload,
+    send_native_voice_on_page,
+    synthesize_speech_for_voice_message,
+)
 
 CHAT_API_BASE = "https://chat.googleapis.com/v1"
 CHAT_UPLOAD_BASE = "https://chat.googleapis.com/upload/v1"
@@ -270,8 +280,7 @@ class GoogleChatClient:
 
     @staticmethod
     def _account_hint_for(profile: AccountProfile) -> str | None:
-        val = (profile.email or profile.alias or "").strip()
-        return val or None
+        return resolve_account_hint(profile)
 
     @staticmethod
     def _web_url(profile: AccountProfile) -> str:
@@ -880,8 +889,21 @@ class GoogleChatClient:
         thread_key: str | None = None,
         attachments: list[str] | None = None,
         cards_v2: list[dict[str, Any]] | None = None,
+        voice_message: bool = False,
+        voice_profile: str | None = None,
         dry_run: bool = True,
     ) -> dict[str, Any]:
+        if voice_message:
+            audio_arg = attachments[0] if attachments else None
+            return self.send_voice_message(
+                space,
+                audio_path=audio_arg,
+                text=text or None,
+                voice_profile=voice_profile,
+                account=account,
+                dry_run=dry_run,
+            )
+
         profile = self.store.get_account(account)
         space_id = self._resolve_space_id(profile, space)
         sp_meta = self.vault.resolve_space(space_id, account=profile.alias)
@@ -954,6 +976,106 @@ class GoogleChatClient:
         norm["is_outgoing"] = True
         self.vault.upsert_message(profile.alias, norm, account_email=profile.email)
         return {"dry_run": False, "status": "sent", "message": self.policy.redact_message(norm)[0]}
+
+    def send_voice_message(
+        self,
+        space: str,
+        *,
+        audio_path: str | Path | None = None,
+        text: str | None = None,
+        voice_profile: str | None = None,
+        account: str | None = None,
+        speech_api_url: str | None = None,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Send a native inline Google Chat voice message (from local audio or Roshi Speech TTS)."""
+        profile = self.store.get_account(account)
+        space_id = self._resolve_space_id(profile, space)
+        sp_meta = self.vault.resolve_space(space_id, account=profile.alias)
+        self.policy.ensure_send_allowed(
+            account=profile.alias,
+            space=sp_meta or space_id,
+            text=text or "",
+        )
+        if not audio_path and not (text and text.strip()):
+            raise ValueError("Provide either `audio_path` (local audio file) or `text` (to synthesize via Roshi Speech).")
+        if profile.mode != "web":
+            raise NotImplementedError(
+                "Native inline Google Chat voice messages are only supported in `mode='web'` accounts."
+            )
+
+        resolved_audio: Path | None = None
+        if audio_path:
+            resolved_audio = Path(audio_path).expanduser().resolve()
+            if not resolved_audio.is_file():
+                raise FileNotFoundError(f"Voice audio file not found: {resolved_audio}")
+            if resolved_audio.stat().st_size <= 0:
+                raise ValueError(f"Voice audio file is empty: {resolved_audio}")
+
+        if dry_run:
+            preview: dict[str, Any] = {
+                "dry_run": True,
+                "account": profile.alias,
+                "account_hint": self._account_hint_for(profile),
+                "mode": profile.mode,
+                "space_id": space_id,
+                "space_name": self.policy.redact_text(sp_meta["display_name"]) if sp_meta else space_id,
+                "audio_source": "local_file" if resolved_audio else "roshi_speech_tts",
+                "audio_path": str(resolved_audio) if resolved_audio else None,
+                "text": text or "",
+                "voice_profile": voice_profile or "",
+            }
+            if resolved_audio is not None:
+                prep_meta = prepare_voice_audio_payload(resolved_audio, allow_ffmpeg_compress=False)
+                preview["raw_bytes"] = prep_meta["raw_bytes"]
+                preview["total_b64_bytes"] = prep_meta["total_b64_bytes"]
+                preview["estimated_chunks"] = prep_meta["chunk_count"]
+            return preview
+
+        synth_meta: dict[str, Any] | None = None
+        if resolved_audio is None:
+            synth_meta = synthesize_speech_for_voice_message(
+                text or "",
+                voice_profile=voice_profile,
+                speech_api_url=speech_api_url,
+            )
+            resolved_audio = Path(synth_meta["audio_path"])
+
+        res = self._web_send_voice_message(
+            profile,
+            space_id,
+            resolved_audio,
+            text=text or "",
+            synthesized_meta=synth_meta,
+        )
+        return res
+
+    def download_voice_message(
+        self,
+        space: str,
+        *,
+        account: str | None = None,
+        play_index: int = -1,
+        output_path: str | Path | None = None,
+        message_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Silently capture and download an untranscribed Google Chat voice message (muted, zero playback)."""
+        profile = self.store.get_account(account)
+        space_id = self._resolve_space_id(profile, space)
+        sp_meta = self.vault.resolve_space(space_id, account=profile.alias)
+        self.policy.ensure_space_allowed(sp_meta or space_id, account=profile.alias)
+        if profile.mode != "web":
+            raise NotImplementedError(
+                "`download_voice_message` captures web voice messages in `mode='web'`; "
+                "use `extract_attachment` / `download_media_bytes` for REST API accounts."
+            )
+        return self._web_download_voice_message(
+            profile,
+            space_id,
+            play_index=play_index,
+            output_path=output_path,
+            message_id=message_id,
+        )
 
     def update_message(
         self,
@@ -1895,6 +2017,55 @@ class GoogleChatClient:
             status_text=f"Reading {space_name or space_id}…",
         )
 
+    @staticmethod
+    def _current_page_href(page: Any) -> str:
+        try:
+            href = page.evaluate("() => String(location.href || '')")
+            if isinstance(href, str) and href:
+                return href
+        except Exception:
+            pass
+        return str(getattr(page, "url", "") or "")
+
+    def _assert_space_url_loaded(
+        self,
+        page: Any,
+        profile: AccountProfile,
+        space_id: str,
+        *,
+        web_group_id: str = "",
+        space_type: str = "",
+    ) -> str:
+        """Ensure the active Google Chat tab URL actually contains the target space slug."""
+        slug = space_id.replace("spaces/", "").strip()
+        if not slug:
+            return self._current_page_href(page)
+        for _ in range(10):
+            cur = self._current_page_href(page)
+            if slug in cur:
+                return cur
+            page.wait_for_timeout(400)
+
+        # Direct URL fallback if sidebar click did not update location.href
+        route = "dm" if (space_type == "DIRECT_MESSAGE" or web_group_id.startswith("dm/")) else "chat"
+        page.goto(
+            f"{CHAT_WEB_ORIGIN}/u/{int(profile.authuser)}/app/{route}/{slug}",
+            wait_until="domcontentloaded",
+            timeout=35_000,
+        )
+        for _ in range(12):
+            cur = self._current_page_href(page)
+            if slug in cur:
+                page.wait_for_timeout(800)
+                return cur
+            page.wait_for_timeout(500)
+
+        final_url = self._current_page_href(page)
+        raise RuntimeError(
+            f"Refusing to operate on Google Chat space: active tab URL {final_url!r} "
+            f"does not match target space {space_id!r}."
+        )
+
     def _web_send_message(self, profile: AccountProfile, space_id: str, text: str) -> dict[str, Any]:
         return self._run_with_web_session_retry(
             profile,
@@ -1915,7 +2086,7 @@ class GoogleChatClient:
             if handled:
                 return dict(proxied or {})
 
-        def _op(context: Any, page: Any, transport: str) -> tuple[str, str]:
+        def _op(context: Any, page: Any, transport: str) -> tuple[str, str, str, bool]:
             from_live = transport in ("twin_bridge", "live_browser_cdp")
             self._ensure_chat_loaded(context, page, profile, from_live_browser=from_live)
             resolved_id, web_gid, sp_type, resolved_name = self._resolve_live_space_target(
@@ -1932,37 +2103,92 @@ class GoogleChatClient:
                 web_group_id=web_gid,
                 space_type=sp_type,
             )
+            self._assert_space_url_loaded(
+                page,
+                profile,
+                resolved_id,
+                web_group_id=web_gid,
+                space_type=sp_type,
+            )
+            slug = resolved_id.replace("spaces/", "").strip()
             box = page.locator('div[role="textbox"][contenteditable="true"]').last
             box.wait_for(state="visible", timeout=20_000)
-            box.click()
-            filled_ok = False
-            try:
-                box.fill(text)
-                filled_ok = True
-            except Exception:
-                filled_ok = False
-            if not filled_ok:
-                page.evaluate(
-                    """(msg) => {
-                        const boxes = Array.from(document.querySelectorAll('div[role="textbox"][contenteditable="true"]'));
-                        const el = boxes[boxes.length - 1];
-                        if (!el) throw new Error('Composer textbox not found');
-                        el.focus();
-                        document.execCommand('selectAll', false, null);
-                        const ok = document.execCommand('insertText', false, msg);
-                        if (!ok) {
-                            el.textContent = msg;
-                            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: msg, inputType: 'insertText' }));
-                        }
-                    }""",
-                    text,
-                )
-            page.keyboard.press("Enter")
-            page.wait_for_timeout(1500)
-            self._persist_context_cookies(context, profile)
-            return resolved_id, resolved_name
 
-        resolved_id, space_name = self._run_web_page(
+            send_method = "clipboard_paste"
+            sent_via_paste = False
+            try:
+                pasted = page.evaluate(
+                    build_clipboard_paste_js(),
+                    {"slug": slug, "text": text},
+                )
+                if isinstance(pasted, dict) and pasted.get("reason") == "wrong_space_url":
+                    raise RuntimeError(
+                        f"Refusing to send: active tab URL {pasted.get('url')!r} does not match target space {resolved_id!r}."
+                    )
+                if isinstance(pasted, dict) and pasted.get("ok") and int(pasted.get("len") or 0) > 0:
+                    page.wait_for_timeout(700)
+                    btn_res = page.evaluate(CLICK_SEND_BUTTON_JS)
+                    if isinstance(btn_res, dict) and btn_res.get("clicked"):
+                        sent_via_paste = True
+                    else:
+                        page.keyboard.press("Enter")
+                        sent_via_paste = True
+            except RuntimeError:
+                raise
+            except Exception:
+                sent_via_paste = False
+
+            if not sent_via_paste:
+                send_method = "fallback_fill"
+                box.click()
+                filled_ok = False
+                try:
+                    box.fill(text)
+                    filled_ok = True
+                except Exception:
+                    filled_ok = False
+                if not filled_ok:
+                    page.evaluate(
+                        """(msg) => {
+                            const boxes = Array.from(document.querySelectorAll('div[role="textbox"][contenteditable="true"]'));
+                            const el = boxes[boxes.length - 1];
+                            if (!el) throw new Error('Composer textbox not found');
+                            el.focus();
+                            document.execCommand('selectAll', false, null);
+                            const ok = document.execCommand('insertText', false, msg);
+                            if (!ok) {
+                                el.textContent = msg;
+                                el.dispatchEvent(new InputEvent('input', { bubbles: true, data: msg, inputType: 'insertText' }));
+                            }
+                        }""",
+                        text,
+                    )
+                page.wait_for_timeout(400)
+                btn_res = None
+                try:
+                    btn_res = page.evaluate(CLICK_SEND_BUTTON_JS)
+                except Exception:
+                    btn_res = None
+                if not (isinstance(btn_res, dict) and btn_res.get("clicked")):
+                    page.keyboard.press("Enter")
+
+            # Verify compose box cleared (poll briefly up to 2.5s)
+            compose_cleared = True
+            for _ in range(5):
+                page.wait_for_timeout(500)
+                try:
+                    chk = page.evaluate(CHECK_COMPOSE_CLEARED_JS)
+                    if isinstance(chk, dict) and "cleared" in chk:
+                        compose_cleared = bool(chk["cleared"])
+                        if compose_cleared:
+                            break
+                except Exception:
+                    break
+
+            self._persist_context_cookies(context, profile)
+            return resolved_id, resolved_name, send_method, compose_cleared
+
+        resolved_id, space_name, send_method, compose_cleared = self._run_web_page(
             profile,
             _op,
             status_text=f"Sending to {space_id}…",
@@ -1998,5 +2224,266 @@ class GoogleChatClient:
             "account": profile.alias,
             "space_id": resolved_id,
             "space_name": self.policy.redact_text(space_name),
+            "send_method": send_method,
+            "compose_cleared": compose_cleared,
             "message": self.policy.redact_message(sent_msg)[0],
+        }
+
+    def _web_send_voice_message(
+        self,
+        profile: AccountProfile,
+        space_id: str,
+        audio_path: Path,
+        *,
+        text: str = "",
+        synthesized_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self._run_with_web_session_retry(
+            profile,
+            lambda prof: self._web_send_voice_message_once(
+                prof,
+                space_id,
+                audio_path,
+                text=text,
+                synthesized_meta=synthesized_meta,
+            ),
+        )
+
+    def _web_send_voice_message_once(
+        self,
+        profile: AccountProfile,
+        space_id: str,
+        audio_path: Path,
+        *,
+        text: str = "",
+        synthesized_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if self._is_live_web_profile(profile):
+            handled, proxied = self._try_daemon_bridge_execute(
+                "send_voice_message_raw",
+                {
+                    "account": profile.alias,
+                    "space_id": space_id,
+                    "audio_path": str(audio_path),
+                    "text": text,
+                    "synthesized_meta": synthesized_meta,
+                },
+                timeout=240.0,
+            )
+            if handled:
+                return dict(proxied or {})
+
+        def _op(context: Any, page: Any, transport: str) -> dict[str, Any]:
+            from_live = transport in ("twin_bridge", "live_browser_cdp")
+            self._ensure_chat_loaded(context, page, profile, from_live_browser=from_live)
+            resolved_id, web_gid, sp_type, resolved_name = self._resolve_live_space_target(
+                context,
+                page,
+                profile,
+                space_id,
+                from_live_browser=from_live,
+            )
+            self._navigate_web_space(
+                page,
+                profile,
+                resolved_id,
+                web_group_id=web_gid,
+                space_type=sp_type,
+            )
+            self._assert_space_url_loaded(
+                page,
+                profile,
+                resolved_id,
+                web_group_id=web_gid,
+                space_type=sp_type,
+            )
+            slug = resolved_id.replace("spaces/", "").strip()
+            voice_res = send_native_voice_on_page(
+                page,
+                slug,
+                audio_path,
+                account=profile.alias,
+                space_id=resolved_id,
+                space_name=self.policy.redact_text(resolved_name),
+            )
+            self._persist_context_cookies(context, profile)
+            voice_res["transport"] = transport
+            voice_res["raw_space_name"] = resolved_name
+            return voice_res
+
+        voice_res = self._run_web_page(
+            profile,
+            _op,
+            status_text=f"Sending voice message to {space_id}…",
+        )
+        raw_space_name = str(voice_res.pop("raw_space_name", space_id))
+        if voice_res.get("status") != "sent_voice_via_web":
+            return voice_res
+
+        resolved_id = str(voice_res.get("space_id") or space_id)
+        dur = float(voice_res.get("duration_seconds") or 0.0)
+        ts_ms = int(time.time() * 1000)
+        summary_text = f"[Voice message ({dur:.1f}s)]" + (f" {text.strip()}" if text.strip() else "")
+        sent_msg = {
+            "account": profile.alias,
+            "account_email": profile.email,
+            "space_id": resolved_id,
+            "space_name": raw_space_name,
+            "message_id": f"{resolved_id}/messages/web_voice_{ts_ms}",
+            "thread_id": "",
+            "sender_id": profile.email or profile.alias,
+            "sender_name": profile.email or profile.alias,
+            "sender_email": profile.email,
+            "sender_type": "HUMAN",
+            "is_outgoing": True,
+            "create_time": now_iso(),
+            "create_time_ms": ts_ms,
+            "last_update_time": "",
+            "text": summary_text,
+            "formatted_text": summary_text,
+            "mentions": [],
+            "reactions": [],
+            "attachments": [
+                {
+                    "index": 0,
+                    "name": audio_path.name,
+                    "content_name": audio_path.name,
+                    "content_type": mimetypes.guess_type(str(audio_path))[0] or "audio/mpeg",
+                    "local_path": str(audio_path),
+                }
+            ],
+            "cards": [],
+        }
+        self.vault.upsert_message(profile.alias, sent_msg, account_email=profile.email)
+        voice_res["audio_path"] = str(audio_path)
+        voice_res["synthesized_from_text"] = bool(synthesized_meta is not None)
+        if synthesized_meta:
+            voice_res["speech"] = synthesized_meta
+        voice_res["message"] = self.policy.redact_message(sent_msg)[0]
+        return voice_res
+
+    def _web_download_voice_message(
+        self,
+        profile: AccountProfile,
+        space_id: str,
+        *,
+        play_index: int = -1,
+        output_path: str | Path | None = None,
+        message_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._run_with_web_session_retry(
+            profile,
+            lambda prof: self._web_download_voice_message_once(
+                prof,
+                space_id,
+                play_index=play_index,
+                output_path=output_path,
+                message_id=message_id,
+            ),
+        )
+
+    def _web_download_voice_message_once(
+        self,
+        profile: AccountProfile,
+        space_id: str,
+        *,
+        play_index: int = -1,
+        output_path: str | Path | None = None,
+        message_id: str | None = None,
+    ) -> dict[str, Any]:
+        if self._is_live_web_profile(profile):
+            handled, proxied = self._try_daemon_bridge_execute(
+                "download_voice_message_raw",
+                {
+                    "account": profile.alias,
+                    "space_id": space_id,
+                    "play_index": int(play_index),
+                    "output_path": str(output_path) if output_path else None,
+                    "message_id": message_id,
+                },
+                timeout=120.0,
+            )
+            if handled:
+                return dict(proxied or {})
+
+        def _op(context: Any, page: Any, transport: str) -> dict[str, Any]:
+            from_live = transport in ("twin_bridge", "live_browser_cdp")
+            self._ensure_chat_loaded(context, page, profile, from_live_browser=from_live)
+            resolved_id, web_gid, sp_type, resolved_name = self._resolve_live_space_target(
+                context,
+                page,
+                profile,
+                space_id,
+                from_live_browser=from_live,
+            )
+            self._navigate_web_space(
+                page,
+                profile,
+                resolved_id,
+                web_group_id=web_gid,
+                space_type=sp_type,
+            )
+            self._assert_space_url_loaded(
+                page,
+                profile,
+                resolved_id,
+                web_group_id=web_gid,
+                space_type=sp_type,
+            )
+            dl = capture_and_download_voice_on_page(
+                context,
+                page,
+                play_index=play_index,
+            )
+            self._persist_context_cookies(context, profile)
+            dl["resolved_id"] = resolved_id
+            dl["resolved_name"] = resolved_name
+            dl["transport"] = transport
+            return dl
+
+        dl = self._run_web_page(
+            profile,
+            _op,
+            status_text=f"Capturing voice audio in {space_id}…",
+        )
+        resolved_id = str(dl["resolved_id"])
+        resolved_name = str(dl["resolved_name"])
+        ext = str(dl["extension"] or ".mp3")
+        ts_ms = int(time.time() * 1000)
+        eff_msg_id = message_id or f"{resolved_id}/messages/web_voice_dl_{ts_ms}"
+        file_name = f"voice_message_{ts_ms}{ext}"
+
+        rec = self.vault.record_attachment_file(
+            account=profile.alias,
+            space_id=resolved_id,
+            message_id=eff_msg_id,
+            attachment_index=0,
+            resource_name=f"web_voice:{resolved_id}:{dl['clicked_index']}",
+            file_name=file_name,
+            content_type=str(dl["content_type"] or "audio/mpeg"),
+            data=bytes(dl["data"]),
+        )
+        final_path = Path(rec["local_path"])
+        if output_path:
+            dest = Path(output_path).expanduser().resolve()
+            if dest.is_dir():
+                dest = dest / final_path.name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(bytes(dl["data"]))
+            final_path = dest
+
+        return {
+            "status": "downloaded",
+            "account": profile.alias,
+            "space_id": resolved_id,
+            "space_name": self.policy.redact_text(resolved_name),
+            "message_id": eff_msg_id,
+            "path": str(final_path),
+            "vault_path": str(rec["local_path"]),
+            "sha256": rec["sha256"],
+            "size_bytes": rec["size_bytes"],
+            "content_type": str(dl["content_type"] or "audio/mpeg"),
+            "play_count": int(dl.get("play_count") or 0),
+            "clicked_index": int(dl.get("clicked_index") or 0),
+            "transport": str(dl.get("transport") or ""),
         }

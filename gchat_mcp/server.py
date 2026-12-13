@@ -737,7 +737,9 @@ def get_unread_digest(
     title="Extract Chat Attachment",
     description=(
         "Copy or download a single message attachment to a local file path with SHA-256 verification "
-        "(blocked if conversation/message is ignored or blocked by redaction policy)."
+        "(blocked if conversation/message is ignored or blocked by redaction policy). "
+        "For untranscribed web voice messages, pass `space` (or use `download_voice_message`) to "
+        "silently capture and download the authenticated audio stream."
     ),
     annotations=ToolAnnotations(
         title="Extract Chat Attachment",
@@ -748,17 +750,36 @@ def get_unread_digest(
     ),
 )
 def extract_attachment(
-    message_id: str,
+    message_id: str = "",
     attachment_index: int = 0,
     account: str | None = None,
     output_path: str | None = None,
+    space: str | None = None,
+    play_index: int = -1,
 ) -> dict[str, Any]:
-    """Extract a message attachment from the vault (or download live if needed) for direct inspection."""
+    """Extract a message attachment from the vault (or download live / web voice audio if needed)."""
+    if not message_id and space:
+        return client.download_voice_message(
+            space=space,
+            account=account,
+            play_index=play_index,
+            output_path=output_path,
+        )
     matches = vault.search_messages(query="", account=account, limit=500)
     target_msg = next((m for m in matches if m["message_id"] == message_id), None)
     if target_msg is None:
         raise LookupError(f"Message {message_id!r} not found (or blocked by privacy ignore policy).")
     atts = target_msg.get("attachments") or []
+    if not atts:
+        prof = store.get_account(target_msg["account"])
+        if prof.mode == "web":
+            return client.download_voice_message(
+                space=space or target_msg["space_id"],
+                account=target_msg["account"],
+                play_index=play_index,
+                output_path=output_path,
+                message_id=message_id,
+            )
     if attachment_index < 0 or attachment_index >= len(atts):
         raise IndexError(f"Attachment index {attachment_index} out of range (message has {len(atts)} attachments).")
     att = atts[attachment_index]
@@ -770,6 +791,16 @@ def extract_attachment(
     if not local_src or not local_src.exists():
         rname = att.get("resource_name")
         if not rname:
+            prof = store.get_account(target_msg["account"])
+            ctype = str(att.get("content_type") or "").lower()
+            if prof.mode == "web" and ("audio" in ctype or not ctype):
+                return client.download_voice_message(
+                    space=space or target_msg["space_id"],
+                    account=target_msg["account"],
+                    play_index=play_index,
+                    output_path=output_path,
+                    message_id=message_id,
+                )
             raise FileNotFoundError("Attachment is not in the local vault and has no downloadable API resource_name.")
         blob = client.download_media_bytes(rname, account=target_msg["account"])
         rec = vault.record_attachment_file(
@@ -802,6 +833,46 @@ def extract_attachment(
         "file_name": att.get("content_name") or att.get("name") or final_path.name,
         "content_type": att.get("content_type") or "",
     }
+
+
+@mcp.tool(
+    title="Download Voice Message Audio",
+    description=(
+        "Silently capture and download an untranscribed Google Chat voice message in web mode "
+        "(muted playback hook with immediate pause so zero audio plays aloud) using the account's "
+        "TWiN's Bridge session cookies into the SHA-256 vault and optional `output_path`."
+    ),
+    annotations=ToolAnnotations(
+        title="Download Voice Message Audio",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    ),
+)
+def download_voice_message(
+    space: str,
+    account: str | None = None,
+    play_index: int = -1,
+    output_path: str | None = None,
+    message_id: str | None = None,
+) -> dict[str, Any]:
+    """Capture and download a received voice message in a Google Chat space (defaults to latest: play_index=-1)."""
+    try:
+        return client.download_voice_message(
+            space=space,
+            account=account,
+            play_index=play_index,
+            output_path=output_path,
+            message_id=message_id,
+        )
+    except Exception as exc:
+        return _structured_tool_error(
+            exc,
+            account=account,
+            space=space,
+            play_index=play_index,
+        )
 
 
 # ----------------------------------------------------------------------
@@ -965,7 +1036,8 @@ def resume_export(
 @mcp.tool(
     title="Send Google Chat Message",
     description=(
-        "Send a text message, thread reply, and/or local file attachments to a Google Chat space. "
+        "Send a text message, thread reply, local file attachments, or an optional native inline voice "
+        "message (`voice_message=True`) to a Google Chat space. "
         "Defaults to dry_run=True for safe preview; always confirm with the user before dry_run=False."
     ),
     annotations=ToolAnnotations(
@@ -983,9 +1055,11 @@ def send_message(
     thread_name: str | None = None,
     thread_key: str | None = None,
     attachments: list[str] | None = None,
+    voice_message: bool = False,
+    voice_profile: str | None = None,
     dry_run: bool = True,
 ) -> dict[str, Any]:
-    """Send text or attachments to a space or specific thread."""
+    """Send text, attachments, or a native inline voice message to a space or specific thread."""
     try:
         return client.send_message(
             space=space,
@@ -994,6 +1068,8 @@ def send_message(
             thread_name=thread_name,
             thread_key=thread_key,
             attachments=attachments,
+            voice_message=voice_message,
+            voice_profile=voice_profile,
             dry_run=dry_run,
         )
     except Exception as exc:
@@ -1002,6 +1078,51 @@ def send_message(
             dry_run=dry_run,
             account=account,
             space=space,
+        )
+
+
+@mcp.tool(
+    title="Send Native Voice Message",
+    description=(
+        "Send a native inline Google Chat voice message in web mode from either a local audio file "
+        "(`audio_path`: .mp3/.wav/.m4a/.ogg) OR spoken `text` auto-synthesized via Roshi's Speech MCP "
+        "(https://roshi.speech.local/ using optional `voice_profile`). Uses safe chunked Web Audio "
+        "injection via TWiN's Bridge / CDP with 1ms mic-enumeration priming and zero room-audio capture. "
+        "Defaults to dry_run=True for safe preview; always confirm with the user before dry_run=False."
+    ),
+    annotations=ToolAnnotations(
+        title="Send Native Voice Message",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+)
+def send_voice_message(
+    space: str,
+    audio_path: str | None = None,
+    text: str | None = None,
+    voice_profile: str | None = None,
+    account: str | None = None,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Send a native inline voice message to a Google Chat space (defaults to dry_run=True)."""
+    try:
+        return client.send_voice_message(
+            space=space,
+            audio_path=audio_path,
+            text=text,
+            voice_profile=voice_profile,
+            account=account,
+            dry_run=dry_run,
+        )
+    except Exception as exc:
+        return _structured_tool_error(
+            exc,
+            dry_run=dry_run,
+            account=account,
+            space=space,
+            audio_path=audio_path,
         )
 
 
