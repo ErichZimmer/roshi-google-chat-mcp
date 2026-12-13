@@ -64,6 +64,26 @@ mcp = MCPServer(
 )
 
 
+def _structured_tool_error(exc: Exception, **context: Any) -> dict[str, Any]:
+    """Return a structured JSON error payload instead of crashing MCP tool calls."""
+    err_type = type(exc).__name__
+    msg = str(exc) or err_type
+    payload: dict[str, Any] = {
+        "status": "error",
+        "error": msg,
+        "error_type": err_type,
+        **context,
+        "errors": [{"error": msg, "error_type": err_type, **context}],
+    }
+    low = msg.lower()
+    if isinstance(exc, PermissionError) and any(
+        tok in low for tok in ("remote debugging", "expired", "signed out", "reauth", "403")
+    ):
+        payload["action_required"] = "reauth_or_enable_remote_debugging"
+        payload["setup_url"] = "https://roshi.chat.local/setup"
+    return payload
+
+
 # ----------------------------------------------------------------------
 # 1. Diagnostics, Multi-Account Auth & Webhooks
 # ----------------------------------------------------------------------
@@ -433,14 +453,23 @@ def list_spaces(
         limit: Max spaces to return (default 100).
     """
     src = source.strip().lower()
-    if src == "vault":
-        items = vault.list_spaces(account=account, search=search, space_type=space_type, limit=limit)
-        return {"source": "vault", "count": len(items), "spaces": items}
-    if src == "auto":
-        items = vault.list_spaces(account=account, search=search, space_type=space_type, limit=limit)
-        if items:
+    try:
+        if src == "vault":
+            items = vault.list_spaces(account=account, search=search, space_type=space_type, limit=limit)
             return {"source": "vault", "count": len(items), "spaces": items}
-    return client.list_spaces(account=account, search=search, space_type=space_type, page_size=limit)
+        if src == "auto":
+            items = vault.list_spaces(account=account, search=search, space_type=space_type, limit=limit)
+            if items:
+                return {"source": "vault", "count": len(items), "spaces": items}
+        return client.list_spaces(account=account, search=search, space_type=space_type, page_size=limit)
+    except Exception as exc:
+        return _structured_tool_error(
+            exc,
+            source=src,
+            account=account,
+            count=0,
+            spaces=[],
+        )
 
 
 @mcp.tool(
@@ -802,19 +831,29 @@ def sync_spaces(
     download_media: bool = True,
 ) -> dict[str, Any]:
     """Sync one space or all spaces into `~/RoshiGoogleChat/vault.db`."""
-    if space:
-        return client.sync_space(
-            space,
+    try:
+        if space:
+            return client.sync_space(
+                space,
+                account=account,
+                max_messages=max_messages_per_space,
+                download_media=download_media,
+            )
+        return client.sync_all_spaces(
             account=account,
-            max_messages=max_messages_per_space,
+            all_accounts=all_accounts,
+            max_messages_per_space=max_messages_per_space,
             download_media=download_media,
         )
-    return client.sync_all_spaces(
-        account=account,
-        all_accounts=all_accounts,
-        max_messages_per_space=max_messages_per_space,
-        download_media=download_media,
-    )
+    except Exception as exc:
+        return _structured_tool_error(
+            exc,
+            synced_spaces=0,
+            account=account,
+            space=space,
+            results=[],
+            vault_stats=vault.stats(),
+        )
 
 
 @mcp.tool(
@@ -947,15 +986,23 @@ def send_message(
     dry_run: bool = True,
 ) -> dict[str, Any]:
     """Send text or attachments to a space or specific thread."""
-    return client.send_message(
-        space=space,
-        text=text,
-        account=account,
-        thread_name=thread_name,
-        thread_key=thread_key,
-        attachments=attachments,
-        dry_run=dry_run,
-    )
+    try:
+        return client.send_message(
+            space=space,
+            text=text,
+            account=account,
+            thread_name=thread_name,
+            thread_key=thread_key,
+            attachments=attachments,
+            dry_run=dry_run,
+        )
+    except Exception as exc:
+        return _structured_tool_error(
+            exc,
+            dry_run=dry_run,
+            account=account,
+            space=space,
+        )
 
 
 @mcp.tool(
@@ -987,32 +1034,41 @@ def send_card_message(
     dry_run: bool = True,
 ) -> dict[str, Any]:
     """Send a rich Google Chat Card v2 to either a space or a registered webhook."""
-    cards = build_card_v2(
-        title=title,
-        subtitle=subtitle,
-        body_text=body_text,
-        key_values=key_values,
-        buttons=buttons,
-    )
-    if webhook:
-        return client.send_webhook_message(
-            webhook=webhook,
+    try:
+        cards = build_card_v2(
+            title=title,
+            subtitle=subtitle,
+            body_text=body_text,
+            key_values=key_values,
+            buttons=buttons,
+        )
+        if webhook:
+            return client.send_webhook_message(
+                webhook=webhook,
+                text=fallback_text,
+                thread_key=thread_key,
+                cards_v2=cards,
+                dry_run=dry_run,
+            )
+        if not space:
+            raise ValueError("Provide either `space` or `webhook`.")
+        return client.send_message(
+            space=space,
             text=fallback_text,
+            account=account,
+            thread_name=thread_name,
             thread_key=thread_key,
             cards_v2=cards,
             dry_run=dry_run,
         )
-    if not space:
-        raise ValueError("Provide either `space` or `webhook`.")
-    return client.send_message(
-        space=space,
-        text=fallback_text,
-        account=account,
-        thread_name=thread_name,
-        thread_key=thread_key,
-        cards_v2=cards,
-        dry_run=dry_run,
-    )
+    except Exception as exc:
+        return _structured_tool_error(
+            exc,
+            dry_run=dry_run,
+            account=account,
+            space=space,
+            webhook=webhook,
+        )
 
 
 @mcp.tool(

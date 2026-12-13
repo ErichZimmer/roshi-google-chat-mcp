@@ -38,6 +38,7 @@ from . import __version__
 from .auth import (
     AccountStore,
     auth_security_summary,
+    bring_browser_window_to_front,
     browser_login_web_session,
     detect_installed_browsers,
     get_preferred_browser,
@@ -51,6 +52,7 @@ from .auth import (
     setup_oauth_client,
     slugify_account,
 )
+from .browser_bridge import PersistentCDPBridge
 from .desktop_app import (
     APP_NAME,
     SERVICE_WORKER_JS,
@@ -3363,6 +3365,7 @@ class HostingManager:
         self._bound_host: str | None = None
         self._bound_port: int | None = None
         self._last_sm_result: dict[str, Any] | None = None
+        self._cdp_bridge = PersistentCDPBridge(state_dir=self.state_dir)
 
     @property
     def state_dir(self) -> Path:
@@ -3871,8 +3874,93 @@ class HostingManager:
         pol = PrivacyPolicy(path=sdir / "privacy_policy.json")
         store = AccountStore(state_dir=sdir)
         vlt = ChatVault(vault_dir=self._explicit_vault_dir, policy=pol)
-        cli_obj = GoogleChatClient(store=store, policy=pol, vault=vlt)
+        cli_obj = GoogleChatClient(
+            store=store,
+            policy=pol,
+            vault=vlt,
+            cdp_bridge=self._cdp_bridge,
+            allow_daemon_proxy=False,
+        )
         return store, pol, vlt, cli_obj
+
+    def execute_bridge_op(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Execute a live-browser Google Chat operation on the daemon's persistent bridge session."""
+        from .client import WebSessionExpiredError
+
+        op = str(payload.get("op") or "").strip().lower()
+        store, _, _, cli_obj = self.get_chat_components()
+        try:
+            if op == "list_spaces":
+                res = cli_obj.list_spaces(
+                    account=payload.get("account"),
+                    search=payload.get("search"),
+                    space_type=payload.get("space_type"),
+                    page_size=int(payload.get("limit") or 100),
+                )
+            elif op == "list_spaces_raw":
+                prof = store.get_account(payload.get("account"))
+                res = cli_obj._web_list_spaces_once(prof)
+            elif op == "sync_account_raw":
+                prof = store.get_account(payload.get("account"))
+                res = cli_obj._web_sync_account_once(
+                    prof,
+                    max_spaces=int(payload.get("max_spaces") or 30),
+                    max_messages_per_space=int(payload.get("max_messages_per_space") or 100),
+                )
+            elif op == "fetch_messages_raw":
+                prof = store.get_account(payload.get("account"))
+                res = cli_obj._web_fetch_messages_once(
+                    prof,
+                    str(payload.get("space_id") or ""),
+                    str(payload.get("space_name") or ""),
+                    limit=int(payload.get("limit") or 50),
+                )
+            elif op == "send_message_raw":
+                prof = store.get_account(payload.get("account"))
+                res = cli_obj._web_send_message_once(
+                    prof,
+                    str(payload.get("space_id") or ""),
+                    str(payload.get("text") or ""),
+                )
+            elif op == "sync_space":
+                res = cli_obj.sync_space(
+                    str(payload.get("space") or ""),
+                    account=payload.get("account"),
+                    max_messages=int(payload.get("max_messages") or 250),
+                    download_media=bool(payload.get("download_media", True)),
+                )
+            elif op == "sync_all":
+                res = cli_obj.sync_all_spaces(
+                    account=payload.get("account"),
+                    all_accounts=bool(payload.get("all_accounts", False)),
+                    max_messages_per_space=int(payload.get("max_messages_per_space") or 250),
+                    download_media=bool(payload.get("download_media", True)),
+                )
+            elif op == "send_message":
+                res = cli_obj.send_message(
+                    str(payload.get("space") or ""),
+                    str(payload.get("text") or ""),
+                    account=payload.get("account"),
+                    thread_name=payload.get("thread_name"),
+                    thread_key=payload.get("thread_key"),
+                    attachments=list(payload.get("attachments") or []) or None,
+                    dry_run=bool(payload.get("dry_run", True)),
+                )
+            else:
+                return int(HTTPStatus.BAD_REQUEST), {"error": f"Unsupported bridge op {op!r}.", "error_type": "ValueError"}
+            return int(HTTPStatus.OK), {"status": "ok", "op": op, "result": res, "bridge": self._cdp_bridge.status()}
+        except WebSessionExpiredError as exc:
+            return int(HTTPStatus.FORBIDDEN), {"error": str(exc), "error_type": "WebSessionExpiredError"}
+        except PermissionError as exc:
+            return int(HTTPStatus.FORBIDDEN), {"error": str(exc), "error_type": "PermissionError"}
+        except LookupError as exc:
+            return int(HTTPStatus.NOT_FOUND), {"error": str(exc), "error_type": "LookupError"}
+        except ValueError as exc:
+            return int(HTTPStatus.BAD_REQUEST), {"error": str(exc), "error_type": "ValueError"}
+        except TimeoutError as exc:
+            return int(HTTPStatus.REQUEST_TIMEOUT), {"error": str(exc), "error_type": "TimeoutError"}
+        except Exception as exc:
+            return int(HTTPStatus.INTERNAL_SERVER_ERROR), {"error": _sanitize_job_error(exc), "error_type": type(exc).__name__}
 
     def get_active_sync_job(self) -> dict[str, Any] | None:
         with self._sync_jobs_lock:
@@ -4318,6 +4406,12 @@ class HostingManager:
                         self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                     return
 
+                if path == "/api/v1/bridge/status":
+                    if not self._enforce_access(require_auth_if_intranet=True):
+                        return
+                    self._send_json({"status": "ok", "bridge": manager._cdp_bridge.status()})
+                    return
+
                 if path == "/api/v1/auth/browsers":
                     if not self._enforce_access(require_auth_if_intranet=True):
                         return
@@ -4464,6 +4558,38 @@ class HostingManager:
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path
 
+                if path == "/api/v1/bridge/execute":
+                    if not self._client_is_loopback():
+                        self._send_json(
+                            {"error": "Persistent browser bridge endpoints are strictly restricted to local loopback requests."},
+                            status=HTTPStatus.FORBIDDEN,
+                        )
+                        return
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    status_code, res = manager.execute_bridge_op(body)
+                    self._send_json(res, status=status_code)
+                    return
+
+                if path == "/api/v1/auth/focus-browser":
+                    if not self._client_is_loopback():
+                        self._send_json(
+                            {"error": "Focusing browser windows is strictly restricted to local loopback requests."},
+                            status=HTTPStatus.FORBIDDEN,
+                        )
+                        return
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    res = bring_browser_window_to_front(
+                        str(body.get("browser") or "") or None,
+                        state_dir=manager.state_dir,
+                        delegated=True,
+                    )
+                    self._send_json(res)
+                    return
+
                 if path == "/api/v1/auth/open-remote-debugging":
                     if not self._client_is_loopback():
                         self._send_json(
@@ -4478,6 +4604,8 @@ class HostingManager:
                         res = open_remote_debugging_setup(
                             str(body.get("browser") or "") or None,
                             state_dir=manager.state_dir,
+                            force_open=bool(body.get("force_open", False)),
+                            delegated=True,
                         )
                         self._send_json(res)
                     except ValueError as exc:
@@ -4845,6 +4973,10 @@ class HostingManager:
 
     def stop(self) -> dict[str, Any]:
         """Stop any running in-process Sanctuary Status & Hosting Dashboard server."""
+        try:
+            self._cdp_bridge.close()
+        except Exception:
+            pass
         with self._lock:
             srv = self._server
             thr = self._thread

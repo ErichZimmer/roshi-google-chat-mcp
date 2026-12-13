@@ -801,7 +801,7 @@ class TestRoshiGoogleChatMCP(unittest.TestCase):
         )
 
         # Validate version consistency across manifests & package
-        self.assertEqual(__version__, "0.3.0")
+        self.assertEqual(__version__, "0.3.1")
         self.assertIn(f'version = "{__version__}"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         for rel in (
             "plugin.json",
@@ -870,6 +870,46 @@ class TestRoshiGoogleChatMCP(unittest.TestCase):
             self.assertFalse(res["notified"])
             self.assertEqual(res["skipped_reason"], "google_chat_unreachable")
             self.assertIn("https://roshi.chat.local/setup?reason=reauth&account=enc_acct", res["setup_url"])
+
+    def test_twin_bridge_preferred_and_fallback(self) -> None:
+        from unittest import mock as _mock
+        from gchat_mcp.auth import browser_login_web_session
+
+        fake_cookies = [
+            {"name": "SAPISID", "value": "tb-sap", "domain": ".google.com", "path": "/", "secure": True, "httpOnly": False},
+            {"name": "SID", "value": "tb-sid", "domain": ".google.com", "path": "/", "secure": True, "httpOnly": True},
+        ]
+
+        class _FakeResp:
+            status_code = 200
+            url = "https://chat.google.com/u/0/"
+            text = "<html>jane@example.com</html>"
+
+        class _FakeClient:
+            def __init__(self, **kw):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def get(self, url):
+                return _FakeResp()
+
+        with _mock.patch(
+            "gchat_mcp.twin_bridge_client.ensure_twin_bridge_session",
+            return_value={"session_id": "s1", "browser": "chrome", "profile_directory": "Profile 2", "profile_email": "jane@example.com"},
+        ), _mock.patch(
+            "gchat_mcp.twin_bridge_client.TwinBridgeClient.get_cookies",
+            return_value=fake_cookies,
+        ), _mock.patch(
+            "gchat_mcp.auth.httpx.Client",
+            _FakeClient,
+        ):
+            res = browser_login_web_session(self.store, alias="tb_chat", headless=False)
+            self.assertEqual(res["auth_source"], "twin_bridge")
+            self.assertEqual(res["account"]["email"], "jane@example.com")
+            loaded = self.store.load_cookies_list(self.store.get_account("tb_chat"))
+            self.assertEqual(loaded[0]["value"], "tb-sap")
 
 
 if __name__ == "__main__":

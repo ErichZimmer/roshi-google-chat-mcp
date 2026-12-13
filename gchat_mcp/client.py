@@ -14,10 +14,13 @@ Handles:
 from __future__ import annotations
 
 import hashlib
+import json
 import mimetypes
 import re
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
@@ -25,14 +28,17 @@ import httpx
 
 from .auth import (
     CHAT_WEB_ORIGIN,
+    DEFAULT_STATE_DIR,
     SAPISID_COOKIE_NAMES,
     AccountProfile,
     AccountStore,
+    _resolve_active_dashboard_port,
     detect_system_browser_channel,
     get_valid_bearer_token,
     mask_webhook_url,
     refresh_web_session,
 )
+from .browser_bridge import LiveBrowserUnavailableError, PersistentCDPBridge
 from .policy import PrivacyPolicy
 from .vault import ChatVault, now_iso, parse_rfc3339_to_ms
 
@@ -44,6 +50,10 @@ _T = TypeVar("_T")
 
 class WebSessionExpiredError(PermissionError):
     """Raised when a Google Chat web-mode browser session is signed out or missing SAPISID cookies."""
+
+    def __init__(self, message: str = "", *, from_live_browser: bool = False) -> None:
+        super().__init__(message)
+        self.from_live_browser = bool(from_live_browser)
 
 
 def normalize_space_resource(space_id: str) -> str:
@@ -231,11 +241,136 @@ class GoogleChatClient:
         vault: ChatVault,
         *,
         http_client_factory: Callable[[], httpx.Client] | None = None,
+        cdp_bridge: PersistentCDPBridge | None = None,
+        allow_daemon_proxy: bool = True,
     ) -> None:
         self.store = store
         self.policy = policy
         self.vault = vault
         self._http_client_factory = http_client_factory
+        self._cdp_bridge = cdp_bridge
+        self._local_bridge: PersistentCDPBridge | None = None
+        self._allow_daemon_proxy = bool(allow_daemon_proxy)
+
+    @staticmethod
+    def _is_live_web_profile(profile: AccountProfile) -> bool:
+        extra = profile.extra if isinstance(profile.extra, dict) else {}
+        return str(extra.get("auth_source") or "").strip() != "isolated_profile"
+
+    @staticmethod
+    def _saved_browser_for(profile: AccountProfile) -> str:
+        extra = profile.extra if isinstance(profile.extra, dict) else {}
+        return str(extra.get("browser") or "chrome").strip() or "chrome"
+
+    @staticmethod
+    def _saved_chrome_profile_for(profile: AccountProfile) -> str | None:
+        extra = profile.extra if isinstance(profile.extra, dict) else {}
+        val = str(extra.get("chrome_profile_directory") or "").strip()
+        return val or None
+
+    @staticmethod
+    def _account_hint_for(profile: AccountProfile) -> str | None:
+        val = (profile.email or profile.alias or "").strip()
+        return val or None
+
+    @staticmethod
+    def _web_url(profile: AccountProfile) -> str:
+        return f"{CHAT_WEB_ORIGIN}/u/{int(profile.authuser)}/"
+
+    def _get_persistent_bridge(self) -> PersistentCDPBridge:
+        if self._cdp_bridge is not None:
+            return self._cdp_bridge
+        if self._local_bridge is None:
+            self._local_bridge = PersistentCDPBridge(state_dir=self.store.state_dir)
+        return self._local_bridge
+
+    def _try_daemon_bridge_execute(
+        self,
+        op: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float = 180.0,
+    ) -> tuple[bool, Any]:
+        """Route live-browser web ops through the Default-desktop daemon's persistent bridge when running."""
+        if self._cdp_bridge is not None or not self._allow_daemon_proxy:
+            return False, None
+        sdir = self.store.state_dir
+        if sdir != DEFAULT_STATE_DIR and not (sdir / "hosting.json").is_file():
+            return False, None
+        port = _resolve_active_dashboard_port(sdir)
+        url = f"http://127.0.0.1:{port}/api/v1/bridge/execute"
+        body = json.dumps({"op": op, **payload}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw) if raw.strip() else {}
+                return True, data.get("result")
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                err_obj = json.loads(raw)
+                msg = str(err_obj.get("error") or raw)
+                err_type = str(err_obj.get("error_type") or "")
+            except Exception:
+                msg = raw or str(exc)
+                err_type = ""
+            if err_type == "WebSessionExpiredError":
+                raise WebSessionExpiredError(msg, from_live_browser=True) from exc
+            if err_type == "LookupError":
+                raise LookupError(msg) from exc
+            if exc.code == 404 and not err_type:
+                return False, None
+            if exc.code == 403 or err_type == "PermissionError":
+                raise PermissionError(msg) from exc
+            if exc.code == 400 or err_type == "ValueError":
+                raise ValueError(msg) from exc
+            if exc.code == 408 or err_type == "TimeoutError":
+                raise TimeoutError(msg) from exc
+            raise RuntimeError(msg) from exc
+        except (urllib.error.URLError, OSError):
+            return False, None
+
+    def _run_web_page(
+        self,
+        profile: AccountProfile,
+        callback: Callable[[Any, Any, str], _T],
+        *,
+        target_url: str | None = None,
+        status_text: str = "Agent Active",
+    ) -> _T:
+        """Execute `callback(context, page, transport)` via TWiN's Bridge -> Live Chrome CDP -> headless fallback."""
+        home_url = target_url or self._web_url(profile)
+        if self._is_live_web_profile(profile):
+            bridge = self._get_persistent_bridge()
+            try:
+                return bridge.run_on_live_tab(
+                    self._saved_browser_for(profile),
+                    callback,
+                    target_url=home_url,
+                    status_text=status_text,
+                    keep_watching_badge=True,
+                    profile_directory=self._saved_chrome_profile_for(profile),
+                    account_hint=self._account_hint_for(profile),
+                )
+            except LiveBrowserUnavailableError:
+                pass
+
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            context = self._open_web_context(p, profile, headless=True)
+            try:
+                page = context.pages[0] if context.pages else context.new_page()
+                return callback(context, page, "isolated_profile")
+            finally:
+                context.close()
 
     def _http_client(self, timeout: float = 30.0) -> httpx.Client:
         if self._http_client_factory is not None:
@@ -1047,11 +1182,14 @@ class GoogleChatClient:
         if cached:
             return str(cached["space_id"])
         # Refresh space list once if not cached
-        if profile.mode in ("oauth", "service_account", "env"):
+        if profile.mode in ("oauth", "service_account", "env", "web"):
             listed = self.list_spaces(account=profile.alias, fetch_all=True)
             low = s.lower()
             for sp in listed["spaces"]:
-                if low == sp["display_name"].lower() or low in sp["display_name"].lower():
+                if low == sp["display_name"].lower():
+                    return str(sp["space_id"])
+            for sp in listed["spaces"]:
+                if low in sp["display_name"].lower():
                     return str(sp["space_id"])
         return normalize_space_resource(s) if re.fullmatch(r"[A-Za-z0-9_-]{6,}", s) else s
 
@@ -1383,6 +1521,132 @@ class GoogleChatClient:
         )
         page.wait_for_timeout(4500)
 
+    def _ensure_chat_loaded(
+        self,
+        context: Any,
+        page: Any,
+        profile: AccountProfile,
+        *,
+        force_home: bool = False,
+        from_live_browser: bool = False,
+    ) -> None:
+        """Navigate to Google Chat if needed, wait briefly for SPA readiness, and verify authentication."""
+        home_url = self._web_url(profile)
+        cur_url = str(getattr(page, "url", "") or "")
+        u_prefix = f"/u/{int(profile.authuser)}"
+        on_chat = (
+            ("chat.google.com" in cur_url and (u_prefix in cur_url or int(profile.authuser) == 0))
+            or ("mail.google.com/chat" in cur_url and (u_prefix in cur_url or int(profile.authuser) == 0))
+        ) and "accounts.google.com" not in cur_url
+        if force_home or not on_chat:
+            page.goto(home_url, wait_until="domcontentloaded", timeout=35_000)
+            deadline = time.monotonic() + 8.5
+            while time.monotonic() < deadline:
+                cur_u = str(getattr(page, "url", "") or "")
+                if "accounts.google.com" in cur_u:
+                    break
+                try:
+                    ready = page.evaluate(
+                        """() => Boolean(
+                            document.querySelector('[data-group-id], a[href*="/room/"], a[href*="/dm/"], a[href*="/space/"], div[role="textbox"][contenteditable="true"]')
+                        )"""
+                    )
+                    if ready:
+                        break
+                except Exception:
+                    pass
+                page.wait_for_timeout(400)
+            page.wait_for_timeout(600)
+        self._ensure_web_session_authenticated(
+            context,
+            page,
+            profile,
+            from_live_browser=from_live_browser,
+        )
+
+    def _space_meta_from_vault(self, profile: AccountProfile, space_id_or_name: str) -> tuple[str, str, str, str]:
+        sp_meta = self.vault.resolve_space(space_id_or_name, account=profile.alias)
+        raw_meta: dict[str, Any] = {}
+        if sp_meta and isinstance(sp_meta.get("raw_json"), str):
+            try:
+                raw_meta = json.loads(sp_meta["raw_json"])
+            except Exception:
+                raw_meta = {}
+        resolved_id = str((sp_meta or {}).get("space_id") or space_id_or_name)
+        web_gid = str(raw_meta.get("web_group_id") or "")
+        sp_type = str((sp_meta or {}).get("space_type") or "")
+        space_name = str((sp_meta or {}).get("display_name") or resolved_id)
+        return resolved_id, web_gid, sp_type, space_name
+
+    def _resolve_live_space_target(
+        self,
+        context: Any,
+        page: Any,
+        profile: AccountProfile,
+        space_id_or_name: str,
+        *,
+        from_live_browser: bool = False,
+    ) -> tuple[str, str, str, str]:
+        """Resolve `(space_id, web_group_id, space_type, display_name)` from vault or live Google Chat sidebar."""
+        resolved_id, web_gid, sp_type, space_name = self._space_meta_from_vault(profile, space_id_or_name)
+        if web_gid and resolved_id.startswith("spaces/"):
+            return resolved_id, web_gid, sp_type, space_name
+
+        # Fallback: extract spaces from the live sidebar (navigating home if sidebar isn't visible yet)
+        live_spaces = self._extract_web_spaces(page)
+        if not live_spaces:
+            self._ensure_chat_loaded(context, page, profile, force_home=True, from_live_browser=from_live_browser)
+            live_spaces = self._extract_web_spaces(page)
+
+        for sp in live_spaces:
+            if not self.policy.is_space_ignored(sp):
+                self.vault.upsert_space(profile.alias, sp, account_email=profile.email)
+
+        candidates = [c for c in (resolved_id, space_id_or_name) if c]
+        low_targets = [c.strip().lower() for c in candidates]
+        norm_targets = {normalize_space_resource(c).lower() for c in candidates if c.strip()}
+
+        # 1. Exact space_id match
+        for sp in live_spaces:
+            sid = str(sp.get("space_id") or "")
+            if sid.lower() in norm_targets or sid.lower() in low_targets:
+                return (
+                    sid,
+                    str(sp.get("web_group_id") or ""),
+                    str(sp.get("space_type") or ""),
+                    str(sp.get("display_name") or sid),
+                )
+
+        # 2. Exact case-insensitive display_name match
+        for sp in live_spaces:
+            dname = str(sp.get("display_name") or "").strip()
+            if dname.lower() in low_targets:
+                sid = str(sp.get("space_id") or "")
+                return (
+                    sid,
+                    str(sp.get("web_group_id") or ""),
+                    str(sp.get("space_type") or ""),
+                    dname or sid,
+                )
+
+        # 3. Substring display_name match
+        for sp in live_spaces:
+            dname = str(sp.get("display_name") or "").strip()
+            if any(t and t in dname.lower() for t in low_targets):
+                sid = str(sp.get("space_id") or "")
+                return (
+                    sid,
+                    str(sp.get("web_group_id") or ""),
+                    str(sp.get("space_type") or ""),
+                    dname or sid,
+                )
+
+        if not resolved_id.startswith("spaces/"):
+            raise LookupError(
+                f"Space {space_id_or_name!r} was not found in vault or live Google Chat sidebar for {profile.alias!r}."
+            )
+        return resolved_id, web_gid, sp_type, space_name
+
     def _web_sync_account(
         self,
         profile: AccountProfile,
@@ -1391,7 +1655,7 @@ class GoogleChatClient:
         max_messages_per_space: int = 100,
         progress_cb: Callable[[str], None] | None = None,
     ) -> list[dict[str, Any]]:
-        """Sync spaces and messages for a `mode='web'` account inside ONE headless browser session."""
+        """Sync spaces and messages for a `mode='web'` account inside ONE live/fallback browser session."""
         return self._run_with_web_session_retry(
             profile,
             lambda prof: self._web_sync_account_once(
@@ -1410,82 +1674,103 @@ class GoogleChatClient:
         max_messages_per_space: int = 100,
         progress_cb: Callable[[str], None] | None = None,
     ) -> list[dict[str, Any]]:
-        from playwright.sync_api import sync_playwright
+        if self._is_live_web_profile(profile) and progress_cb is None:
+            handled, proxied = self._try_daemon_bridge_execute(
+                "sync_account_raw",
+                {
+                    "account": profile.alias,
+                    "max_spaces": int(max_spaces),
+                    "max_messages_per_space": int(max_messages_per_space),
+                },
+                timeout=240.0,
+            )
+            if handled:
+                return list(proxied or [])
 
-        url = f"{CHAT_WEB_ORIGIN}/u/{int(profile.authuser)}/"
-        results: list[dict[str, Any]] = []
-        with sync_playwright() as p:
-            context = self._open_web_context(p, profile, headless=True)
-            try:
-                page = context.pages[0] if context.pages else context.new_page()
-                page.goto(url, wait_until="domcontentloaded", timeout=35_000)
-                page.wait_for_timeout(5500)
-                self._ensure_web_session_authenticated(context, page, profile)
-                spaces = self._extract_web_spaces(page)[: max(1, int(max_spaces))]
-                for idx, sp in enumerate(spaces, 1):
-                    if self.policy.is_space_ignored(sp):
-                        continue
-                    self.vault.upsert_space(profile.alias, sp, account_email=profile.email)
-                    if progress_cb:
-                        try:
-                            progress_cb(
-                                f"Syncing {profile.alias} ({idx}/{len(spaces)}): {sp['display_name']}…"
-                            )
-                        except Exception:
-                            pass
+        def _op(context: Any, page: Any, transport: str) -> list[dict[str, Any]]:
+            from_live = transport in ("twin_bridge", "live_browser_cdp")
+            self._ensure_chat_loaded(context, page, profile, from_live_browser=from_live)
+            spaces = self._extract_web_spaces(page)
+            if not spaces:
+                self._ensure_chat_loaded(context, page, profile, force_home=True, from_live_browser=from_live)
+                spaces = self._extract_web_spaces(page)
+            spaces = spaces[: max(1, int(max_spaces))]
+            results: list[dict[str, Any]] = []
+            for idx, sp in enumerate(spaces, 1):
+                if self.policy.is_space_ignored(sp):
+                    continue
+                self.vault.upsert_space(profile.alias, sp, account_email=profile.email)
+                if progress_cb:
                     try:
-                        self._navigate_web_space(
-                            page,
-                            profile,
-                            sp["space_id"],
-                            web_group_id=str(sp.get("web_group_id") or ""),
-                            space_type=str(sp.get("space_type") or ""),
+                        progress_cb(
+                            f"Syncing {profile.alias} ({idx}/{len(spaces)}): {sp['display_name']}…"
                         )
-                        msgs = self._extract_web_messages(
-                            page,
-                            profile,
-                            sp["space_id"],
-                            sp["display_name"],
-                            limit=max_messages_per_space,
-                        )
-                        added = 0
-                        edited = 0
-                        omitted = 0
-                        for m in msgs:
-                            if self.policy.is_message_ignored(m):
-                                omitted += 1
-                                continue
-                            res = self.vault.upsert_message(profile.alias, m, account_email=profile.email)
-                            if res["status"] == "added":
-                                added += 1
-                            elif res["status"] == "edited":
-                                edited += 1
-                        results.append(
-                            {
-                                "account": profile.alias,
-                                "space_id": sp["space_id"],
-                                "display_name": self.policy.redact_text(sp["display_name"]),
-                                "fetched": len(msgs),
-                                "added": added,
-                                "edited": edited,
-                                "ignored_omitted": omitted,
-                                "synced_at": now_iso(),
-                            }
-                        )
-                    except Exception as exc:
-                        results.append(
-                            {
-                                "account": profile.alias,
-                                "space_id": sp["space_id"],
-                                "error": str(exc),
-                            }
-                        )
-                self._persist_context_cookies(context, profile)
-            finally:
-                context.close()
-        return results
+                    except Exception:
+                        pass
+                try:
+                    self._navigate_web_space(
+                        page,
+                        profile,
+                        sp["space_id"],
+                        web_group_id=str(sp.get("web_group_id") or ""),
+                        space_type=str(sp.get("space_type") or ""),
+                    )
+                    msgs = self._extract_web_messages(
+                        page,
+                        profile,
+                        sp["space_id"],
+                        sp["display_name"],
+                        limit=max_messages_per_space,
+                    )
+                    added = 0
+                    edited = 0
+                    omitted = 0
+                    for m in msgs:
+                        if self.policy.is_message_ignored(m):
+                            omitted += 1
+                            continue
+                        res = self.vault.upsert_message(profile.alias, m, account_email=profile.email)
+                        if res["status"] == "added":
+                            added += 1
+                        elif res["status"] == "edited":
+                            edited += 1
+                    results.append(
+                        {
+                            "account": profile.alias,
+                            "space_id": sp["space_id"],
+                            "display_name": self.policy.redact_text(sp["display_name"]),
+                            "fetched": len(msgs),
+                            "added": added,
+                            "edited": edited,
+                            "ignored_omitted": omitted,
+                            "synced_at": now_iso(),
+                        }
+                    )
+                except Exception as exc:
+                    results.append(
+                        {
+                            "account": profile.alias,
+                            "space_id": sp["space_id"],
+                            "error": str(exc),
+                        }
+                    )
+            self._persist_context_cookies(context, profile)
+            return results
 
-    def _ensure_web_session_authenticated(self, context: Any, page: Any, profile: AccountProfile) -> None:
+        return self._run_web_page(
+            profile,
+            _op,
+            status_text=f"Syncing {profile.alias}…",
+        )
+
+    def _ensure_web_session_authenticated(
+        self,
+        context: Any,
+        page: Any,
+        profile: AccountProfile,
+        *,
+        from_live_browser: bool = False,
+    ) -> None:
         """Detect expired/signed-out Google Chat web sessions (accounts.google.com redirect or missing SAPISID)."""
         cur_url = str(getattr(page, "url", "") or "")
         cookies = context.cookies(["https://chat.google.com", "https://mail.google.com", "https://google.com"])
@@ -1494,7 +1779,8 @@ class GoogleChatClient:
             raise WebSessionExpiredError(
                 f"Google Chat web session for account {profile.alias!r} appears expired or signed out. "
                 f"Reconnect interactively via https://roshi.chat.local/setup?reason=reauth&account={profile.alias} or "
-                f"`connect_account(alias={profile.alias!r}, mode='web', headless=False)`."
+                f"`connect_account(alias={profile.alias!r}, mode='web', headless=False)`.",
+                from_live_browser=from_live_browser,
             )
 
     def _run_with_web_session_retry(
@@ -1502,10 +1788,12 @@ class GoogleChatClient:
         profile: AccountProfile,
         operation: Callable[[AccountProfile], _T],
     ) -> _T:
-        """Run a web-mode Playwright operation; if cookies expired, retry once via silent headless refresh."""
+        """Run a web-mode operation; if session expired in isolated fallback, refresh once and retry."""
         try:
             return operation(profile)
-        except WebSessionExpiredError:
+        except WebSessionExpiredError as first_exc:
+            if getattr(first_exc, "from_live_browser", False):
+                raise PermissionError(str(first_exc)) from first_exc
             try:
                 refresh_web_session(self.store, profile, timeout_seconds=45)
             except Exception as exc:
@@ -1524,22 +1812,30 @@ class GoogleChatClient:
         return self._run_with_web_session_retry(profile, self._web_list_spaces_once)
 
     def _web_list_spaces_once(self, profile: AccountProfile) -> list[dict[str, Any]]:
-        from playwright.sync_api import sync_playwright
+        if self._is_live_web_profile(profile):
+            handled, proxied = self._try_daemon_bridge_execute(
+                "list_spaces_raw",
+                {"account": profile.alias},
+                timeout=120.0,
+            )
+            if handled:
+                return list(proxied or [])
 
-        url = f"{CHAT_WEB_ORIGIN}/u/{int(profile.authuser)}/"
-        spaces: list[dict[str, Any]] = []
-        with sync_playwright() as p:
-            context = self._open_web_context(p, profile, headless=True)
-            try:
-                page = context.pages[0] if context.pages else context.new_page()
-                page.goto(url, wait_until="domcontentloaded", timeout=35_000)
-                page.wait_for_timeout(5500)
-                self._ensure_web_session_authenticated(context, page, profile)
+        def _op(context: Any, page: Any, transport: str) -> list[dict[str, Any]]:
+            from_live = transport in ("twin_bridge", "live_browser_cdp")
+            self._ensure_chat_loaded(context, page, profile, from_live_browser=from_live)
+            spaces = self._extract_web_spaces(page)
+            if not spaces:
+                self._ensure_chat_loaded(context, page, profile, force_home=True, from_live_browser=from_live)
                 spaces = self._extract_web_spaces(page)
-                self._persist_context_cookies(context, profile)
-            finally:
-                context.close()
-        return spaces
+            self._persist_context_cookies(context, profile)
+            return spaces
+
+        return self._run_web_page(
+            profile,
+            _op,
+            status_text=f"Listing spaces for {profile.alias}…",
+        )
 
     def _web_fetch_messages(
         self, profile: AccountProfile, space_id: str, space_name: str, *, limit: int = 50
@@ -1552,38 +1848,52 @@ class GoogleChatClient:
     def _web_fetch_messages_once(
         self, profile: AccountProfile, space_id: str, space_name: str, *, limit: int = 50
     ) -> list[dict[str, Any]]:
-        from playwright.sync_api import sync_playwright
+        if self._is_live_web_profile(profile):
+            handled, proxied = self._try_daemon_bridge_execute(
+                "fetch_messages_raw",
+                {
+                    "account": profile.alias,
+                    "space_id": space_id,
+                    "space_name": space_name,
+                    "limit": int(limit),
+                },
+                timeout=120.0,
+            )
+            if handled:
+                return list(proxied or [])
 
-        sp_meta = self.vault.resolve_space(space_id, account=profile.alias)
-        raw_meta: dict[str, Any] = {}
-        if sp_meta and isinstance(sp_meta.get("raw_json"), str):
-            try:
-                raw_meta = __import__("json").loads(sp_meta["raw_json"])
-            except Exception:
-                raw_meta = {}
-        web_gid = str(raw_meta.get("web_group_id") or "")
-        sp_type = str((sp_meta or {}).get("space_type") or "")
+        def _op(context: Any, page: Any, transport: str) -> list[dict[str, Any]]:
+            from_live = transport in ("twin_bridge", "live_browser_cdp")
+            self._ensure_chat_loaded(context, page, profile, from_live_browser=from_live)
+            resolved_id, web_gid, sp_type, resolved_name = self._resolve_live_space_target(
+                context,
+                page,
+                profile,
+                space_id,
+                from_live_browser=from_live,
+            )
+            self._navigate_web_space(
+                page,
+                profile,
+                resolved_id,
+                web_group_id=web_gid,
+                space_type=sp_type,
+            )
+            messages = self._extract_web_messages(
+                page,
+                profile,
+                resolved_id,
+                space_name or resolved_name,
+                limit=limit,
+            )
+            self._persist_context_cookies(context, profile)
+            return messages
 
-        messages: list[dict[str, Any]] = []
-        with sync_playwright() as p:
-            context = self._open_web_context(p, profile, headless=True)
-            try:
-                page = context.pages[0] if context.pages else context.new_page()
-                page.goto(f"{CHAT_WEB_ORIGIN}/u/{int(profile.authuser)}/", wait_until="domcontentloaded", timeout=35_000)
-                page.wait_for_timeout(5000)
-                self._ensure_web_session_authenticated(context, page, profile)
-                self._navigate_web_space(
-                    page,
-                    profile,
-                    space_id,
-                    web_group_id=web_gid,
-                    space_type=sp_type,
-                )
-                messages = self._extract_web_messages(page, profile, space_id, space_name, limit=limit)
-                self._persist_context_cookies(context, profile)
-            finally:
-                context.close()
-        return messages
+        return self._run_web_page(
+            profile,
+            _op,
+            status_text=f"Reading {space_name or space_id}…",
+        )
 
     def _web_send_message(self, profile: AccountProfile, space_id: str, text: str) -> dict[str, Any]:
         return self._run_with_web_session_retry(
@@ -1592,50 +1902,79 @@ class GoogleChatClient:
         )
 
     def _web_send_message_once(self, profile: AccountProfile, space_id: str, text: str) -> dict[str, Any]:
-        from playwright.sync_api import sync_playwright
+        if self._is_live_web_profile(profile):
+            handled, proxied = self._try_daemon_bridge_execute(
+                "send_message_raw",
+                {
+                    "account": profile.alias,
+                    "space_id": space_id,
+                    "text": text,
+                },
+                timeout=120.0,
+            )
+            if handled:
+                return dict(proxied or {})
 
-        sp_meta = self.vault.resolve_space(space_id, account=profile.alias)
-        raw_meta: dict[str, Any] = {}
-        if sp_meta and isinstance(sp_meta.get("raw_json"), str):
+        def _op(context: Any, page: Any, transport: str) -> tuple[str, str]:
+            from_live = transport in ("twin_bridge", "live_browser_cdp")
+            self._ensure_chat_loaded(context, page, profile, from_live_browser=from_live)
+            resolved_id, web_gid, sp_type, resolved_name = self._resolve_live_space_target(
+                context,
+                page,
+                profile,
+                space_id,
+                from_live_browser=from_live,
+            )
+            self._navigate_web_space(
+                page,
+                profile,
+                resolved_id,
+                web_group_id=web_gid,
+                space_type=sp_type,
+            )
+            box = page.locator('div[role="textbox"][contenteditable="true"]').last
+            box.wait_for(state="visible", timeout=20_000)
+            box.click()
+            filled_ok = False
             try:
-                raw_meta = __import__("json").loads(sp_meta["raw_json"])
-            except Exception:
-                raw_meta = {}
-        web_gid = str(raw_meta.get("web_group_id") or "")
-        sp_type = str((sp_meta or {}).get("space_type") or "")
-        space_name = str((sp_meta or {}).get("display_name") or space_id)
-
-        with sync_playwright() as p:
-            context = self._open_web_context(p, profile, headless=True)
-            try:
-                page = context.pages[0] if context.pages else context.new_page()
-                page.goto(f"{CHAT_WEB_ORIGIN}/u/{int(profile.authuser)}/", wait_until="domcontentloaded", timeout=35_000)
-                page.wait_for_timeout(5000)
-                self._ensure_web_session_authenticated(context, page, profile)
-                self._navigate_web_space(
-                    page,
-                    profile,
-                    space_id,
-                    web_group_id=web_gid,
-                    space_type=sp_type,
-                )
-                box = page.locator('div[role="textbox"][contenteditable="true"]').last
-                box.wait_for(state="visible", timeout=20_000)
-                box.click()
                 box.fill(text)
-                page.keyboard.press("Enter")
-                page.wait_for_timeout(1500)
-                self._persist_context_cookies(context, profile)
-            finally:
-                context.close()
+                filled_ok = True
+            except Exception:
+                filled_ok = False
+            if not filled_ok:
+                page.evaluate(
+                    """(msg) => {
+                        const boxes = Array.from(document.querySelectorAll('div[role="textbox"][contenteditable="true"]'));
+                        const el = boxes[boxes.length - 1];
+                        if (!el) throw new Error('Composer textbox not found');
+                        el.focus();
+                        document.execCommand('selectAll', false, null);
+                        const ok = document.execCommand('insertText', false, msg);
+                        if (!ok) {
+                            el.textContent = msg;
+                            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: msg, inputType: 'insertText' }));
+                        }
+                    }""",
+                    text,
+                )
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(1500)
+            self._persist_context_cookies(context, profile)
+            return resolved_id, resolved_name
+
+        resolved_id, space_name = self._run_web_page(
+            profile,
+            _op,
+            status_text=f"Sending to {space_id}…",
+        )
 
         ts_ms = int(time.time() * 1000)
         sent_msg = {
             "account": profile.alias,
             "account_email": profile.email,
-            "space_id": space_id,
+            "space_id": resolved_id,
             "space_name": space_name,
-            "message_id": f"{space_id}/messages/web_sent_{ts_ms}",
+            "message_id": f"{resolved_id}/messages/web_sent_{ts_ms}",
             "thread_id": "",
             "sender_id": profile.email or profile.alias,
             "sender_name": profile.email or profile.alias,
@@ -1657,6 +1996,7 @@ class GoogleChatClient:
             "dry_run": False,
             "status": "sent_via_web",
             "account": profile.alias,
-            "space_id": space_id,
+            "space_id": resolved_id,
+            "space_name": self.policy.redact_text(space_name),
             "message": self.policy.redact_message(sent_msg)[0],
         }

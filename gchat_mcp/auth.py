@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import webbrowser
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -548,17 +549,27 @@ def _has_devtools_port_file(browser_id: str) -> bool:
 def _wake_live_browser_for_cdp(
     browser_id: str,
     *,
-    wake_url: str = "https://roshi.chat.local/",
+    wake_url: str = f"{CHAT_WEB_ORIGIN}/",
     state_dir: Path | str | None = None,
     wait_seconds: float = 8.0,
+    profile_directory: str | None = None,
+    account_hint: str | None = None,
 ) -> dict[str, Any] | None:
-    """If remote debugging was previously enabled (`DevToolsActivePort` exists) but browser is closed, launch it cleanly."""
+    """Wake or open the user's real browser directly into the resolved `--profile-directory` and target URL.
+
+    Never gets stuck when the browser is closed (even if no `DevToolsActivePort` file exists yet):
+    launches Chrome/Edge/Brave directly to `wake_url` in the desired profile and waits for CDP.
+    """
     live = detect_live_browser_cdp(browser_id)
     if live is not None:
         return live
-    if not _has_devtools_port_file(browser_id):
-        return None
-    open_url_in_browser(wake_url, browser=browser_id, state_dir=state_dir)
+    open_url_in_browser(
+        wake_url,
+        browser=browser_id,
+        state_dir=state_dir,
+        profile_directory=profile_directory,
+        account_hint=account_hint,
+    )
     deadline = time.time() + max(2.0, float(wait_seconds))
     while time.time() < deadline:
         live = detect_live_browser_cdp(browser_id)
@@ -576,10 +587,159 @@ def get_remote_debugging_url(browser_id: str) -> str:
     return "chrome://inspect/#remote-debugging"
 
 
+def _resolve_active_dashboard_port(state_dir: Path | str | None = None) -> int:
+    """Read configured local dashboard port from `<state_dir>/hosting.json` (default 8788)."""
+    sdir = _resolve_prefs_state_dir(state_dir)
+    cfg_path = sdir / "hosting.json"
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("port"):
+                p = int(raw["port"])
+                if 1 <= p <= 65535:
+                    return p
+        except Exception:
+            pass
+    return 8788
+
+
+def _is_isolated_desktop() -> bool:
+    """Return True if the current process runs inside an isolated Windows desktop (e.g., `exebox-*`)."""
+    try:
+        from .browser_profiles import is_isolated_windows_desktop
+
+        if is_isolated_windows_desktop():
+            return True
+    except Exception:
+        pass
+    try:
+        from .desktop_app import get_desktop_session_info
+
+        return not bool(get_desktop_session_info().get("is_interactive_default", True))
+    except Exception:
+        return False
+
+
+def _post_loopback_auth_endpoint(
+    path: str,
+    payload: dict[str, Any],
+    *,
+    state_dir: Path | str | None = None,
+    timeout: float = 3.0,
+) -> dict[str, Any] | None:
+    """Delegate a GUI browser action to the Default-desktop local daemon when invoked from an isolated desktop."""
+    sdir = _resolve_prefs_state_dir(state_dir)
+    if state_dir is not None and not (sdir / "hosting.json").is_file():
+        return None
+    port = _resolve_active_dashboard_port(sdir)
+    url = f"http://127.0.0.1:{port}{path}"
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw.strip() else {}
+            if isinstance(parsed, dict):
+                parsed["delegated_via_loopback"] = True
+                return parsed
+    except Exception:
+        return None
+    return None
+
+
+def bring_browser_window_to_front(
+    browser_id: str | None = None,
+    *,
+    state_dir: Path | str | None = None,
+    delegated: bool = False,
+) -> dict[str, Any]:
+    """Gently surface the user's running browser window so Chrome 144+'s 'Allow remote debugging?' prompt is visible."""
+    bid = (browser_id or "chrome").strip().lower() or "chrome"
+    if not delegated and _is_isolated_desktop():
+        delegated_res = _post_loopback_auth_endpoint(
+            "/api/v1/auth/focus-browser",
+            {"browser": bid},
+            state_dir=state_dir,
+        )
+        if delegated_res is not None:
+            return delegated_res
+        return {"focused": False, "browser": bid, "reason": "isolated_desktop_daemon_offline"}
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            markers_map = {
+                "chrome": ("google chrome", " - chrome"),
+                "msedge": ("microsoft edge", " - edge"),
+                "brave": ("brave",),
+                "vivaldi": ("vivaldi",),
+                "opera": ("opera",),
+                "chromium": ("chromium",),
+            }
+            markers = markers_map.get(bid, ("google chrome", "chrome"))
+            matched_hwnds: list[int] = []
+
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def _enum_cb(hwnd: int, _lparam: int) -> bool:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = (buf.value or "").lower()
+                if any(m in title for m in markers):
+                    matched_hwnds.append(hwnd)
+                return True
+
+            user32.EnumWindows(_enum_cb, 0)
+            if matched_hwnds:
+                hwnd = matched_hwnds[0]
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+                return {"focused": True, "browser": bid, "hwnd": int(hwnd)}
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        app_map = {
+            "chrome": "Google Chrome",
+            "msedge": "Microsoft Edge",
+            "brave": "Brave Browser",
+            "vivaldi": "Vivaldi",
+            "opera": "Opera",
+            "chromium": "Chromium",
+        }
+        app_name = app_map.get(bid)
+        if app_name:
+            try:
+                subprocess.Popen(
+                    ["osascript", "-e", f'tell application "{app_name}" to activate'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return {"focused": True, "browser": bid}
+            except OSError:
+                pass
+    return {"focused": False, "browser": bid}
+
+
 def open_remote_debugging_setup(
     browser: str | None = None,
     *,
     state_dir: Path | str | None = None,
+    force_open: bool = False,
+    delegated: bool = False,
 ) -> dict[str, Any]:
     """Open the browser's built-in remote debugging settings page so the user can toggle 1-click live sign-in."""
     chosen = resolve_browser_choice(browser, state_dir=state_dir, require_chromium=True)
@@ -588,13 +748,25 @@ def open_remote_debugging_setup(
     inspect_url = get_remote_debugging_url(bid)
     already_ready = bool(detect_live_browser_cdp(bid))
     opened = False
-    if not already_ready:
-        open_res = open_url_in_browser(inspect_url, browser=bid, state_dir=state_dir)
-        opened = bool(open_res.get("opened"))
+    delegated_via_loopback = False
+    if force_open or not already_ready:
+        if not delegated and _is_isolated_desktop():
+            delegated_res = _post_loopback_auth_endpoint(
+                "/api/v1/auth/open-remote-debugging",
+                {"browser": bid, "force_open": bool(force_open)},
+                state_dir=state_dir,
+            )
+            if delegated_res is not None:
+                opened = bool(delegated_res.get("opened_in_browser"))
+                delegated_via_loopback = True
+        if not delegated_via_loopback:
+            open_res = open_url_in_browser(inspect_url, browser=bid, state_dir=state_dir)
+            opened = bool(open_res.get("opened"))
     return {
-        "status": "already_ready" if already_ready else "opened_setup_page",
+        "status": "already_ready" if (already_ready and not force_open) else "opened_setup_page",
         "live_attach_ready": already_ready,
         "opened_in_browser": opened,
+        "delegated_via_loopback": delegated_via_loopback,
         "browser": bid,
         "browser_name": bname,
         "inspect_url": inspect_url,
@@ -837,13 +1009,42 @@ def open_url_in_browser(
     *,
     browser: str | None = None,
     state_dir: Path | str | None = None,
+    profile_directory: str | None = None,
+    account_hint: str | None = None,
+    mcp_id: str = "roshi-google-chat-mcp",
 ) -> dict[str, Any]:
-    """Open a URL in the most recently active window of the user's chosen system browser.
+    """Open a URL directly in the resolved `--profile-directory` of the user's chosen system browser.
 
-    Uses zero custom flags and no `--user-data-dir` so Chrome/Edge/Brave keeps the exact
-    browser profile already loaded in the user's most recently opened window.
+    Works whether the browser is closed or already running, never opens `about:blank`, and uses zero
+    unsupported/automation flags. Delegates via Server Manager when invoked from an isolated Windows desktop.
     """
+    from .browser_profiles import (
+        is_isolated_windows_desktop,
+        resolve_profile_for_account,
+        try_delegate_open_via_server_manager,
+    )
+
     chosen = resolve_browser_choice(browser, state_dir=state_dir, require_chromium=False)
+    bid = str(chosen.get("id") or "chrome").lower()
+    resolved = resolve_profile_for_account(
+        account_hint=account_hint,
+        profile_directory=profile_directory,
+        browser_id=bid,
+        mcp_id=mcp_id,
+    )
+    target_profile = resolved.get("profile_directory")
+
+    if is_isolated_windows_desktop():
+        delegated = try_delegate_open_via_server_manager(
+            url,
+            browser_id=bid,
+            profile_directory=target_profile,
+            account_hint=account_hint,
+            mcp_id=mcp_id,
+        )
+        if delegated is not None:
+            return {"opened": True, "browser": chosen, "profile_directory": target_profile, "delegated": True}
+
     exe = chosen.get("executable_path")
     popen_kwargs: dict[str, Any] = {
         "stdout": subprocess.DEVNULL,
@@ -857,6 +1058,17 @@ def open_url_in_browser(
     else:
         popen_kwargs["start_new_session"] = True
 
+    if exe and Path(exe).is_file():
+        cmd = [exe]
+        if target_profile and chosen.get("is_chromium", True):
+            cmd.append(f"--profile-directory={target_profile}")
+        cmd.append(url)
+        try:
+            subprocess.Popen(cmd, **popen_kwargs)
+            return {"opened": True, "browser": chosen, "profile_directory": target_profile}
+        except OSError:
+            pass
+
     if sys.platform == "darwin" and chosen.get("id") not in ("system", "fallback"):
         mac_app_names = {
             "chrome": "Google Chrome",
@@ -868,22 +1080,21 @@ def open_url_in_browser(
             "opera": "Opera",
             "chromium": "Chromium",
         }
-        app_name = mac_app_names.get(str(chosen.get("id") or "").lower(), str(chosen.get("name") or ""))
+        app_name = mac_app_names.get(bid, str(chosen.get("name") or ""))
         if app_name:
             try:
-                subprocess.Popen(["open", "-a", app_name, url], **popen_kwargs)
-                return {"opened": True, "browser": chosen}
+                mac_cmd = ["open", "-a", app_name]
+                if target_profile and chosen.get("is_chromium", True):
+                    mac_cmd += ["--args", f"--profile-directory={target_profile}", url]
+                else:
+                    mac_cmd.append(url)
+                subprocess.Popen(mac_cmd, **popen_kwargs)
+                return {"opened": True, "browser": chosen, "profile_directory": target_profile}
             except OSError:
                 pass
 
-    if exe and Path(exe).is_file():
-        try:
-            subprocess.Popen([exe, url], **popen_kwargs)
-            return {"opened": True, "browser": chosen}
-        except OSError:
-            pass
     webbrowser.open(url)
-    return {"opened": True, "browser": chosen}
+    return {"opened": True, "browser": chosen, "profile_directory": target_profile}
 
 
 def detect_system_browser_channel(
@@ -2009,6 +2220,7 @@ def browser_login_web_session(
     make_default: bool = False,
     browser: str | None = None,
     use_live_browser: bool | None = None,
+    profile_directory: str | None = None,
 ) -> dict[str, Any]:
     """Connect to chat.google.com (works on personal Gmail & Workspace).
 
@@ -2064,17 +2276,152 @@ def browser_login_web_session(
     captured_cookies: list[dict[str, Any]] = []
     detected_email = ""
     auth_source = "isolated_profile"
+    bridge_session_meta: dict[str, Any] | None = None
+
+    bid_str = str(chosen_browser.get("id") or "")
+    existing_auth_source = (
+        str(existing_profile.extra.get("auth_source") or "").strip()
+        if (existing_profile and isinstance(existing_profile.extra, dict))
+        else ""
+    )
+    saved_chrome_prof = (
+        str(existing_profile.extra.get("chrome_profile_directory") or "").strip()
+        if (existing_profile and isinstance(existing_profile.extra, dict))
+        else ""
+    )
+    acct_hint = (existing_profile.email if existing_profile and existing_profile.email else "") or (alias or "")
+    target_chrome_prof = profile_directory or saved_chrome_prof or None
+
+    # Primary zero-prompt path: TWiN's Bridge MV3 extension (silent cookie hydration first, then live tab if sign-in needed)
+    if use_live_browser is not False and existing_auth_source != "isolated_profile":
+        try:
+            from .twin_bridge_client import (
+                TwinBridgeClient,
+                TwinBridgeUnavailableError,
+                build_httpx_cookies,
+                ensure_twin_bridge_session,
+            )
+
+            tb_sess = ensure_twin_bridge_session(
+                target_url,
+                browser_id=bid_str,
+                profile_directory=target_chrome_prof,
+                account_hint=acct_hint or None,
+                mcp_id="roshi-google-chat-mcp",
+                wake_if_closed=not headless or existing_auth_source in ("twin_bridge", "live_browser_cdp"),
+            )
+            if tb_sess is not None:
+                tb_client = TwinBridgeClient(
+                    mcp_id="roshi-google-chat-mcp",
+                    session_id=str(tb_sess.get("session_id") or ""),
+                    browser_id=str(tb_sess.get("browser") or bid_str),
+                    profile_directory=str(tb_sess.get("profile_directory") or target_chrome_prof or ""),
+                    account_hint=acct_hint,
+                )
+                if tb_client.ping(timeout=2.0):
+                    chat_domains = ["chat.google.com", "mail.google.com", "google.com", "accounts.google.com"]
+                    silent_cookies = tb_client.get_cookies(domains=chat_domains)
+                    cmap = {c["name"]: c["value"] for c in silent_cookies if c.get("name")}
+                    if any(k in cmap for k in SAPISID_COOKIE_NAMES):
+                        # Verify session silently without opening any visible tab
+                        try:
+                            jar = build_httpx_cookies(silent_cookies)
+                            with httpx.Client(cookies=jar, timeout=12.0, follow_redirects=True) as hc:
+                                probe = hc.get(target_url)
+                                probe_url = str(probe.url)
+                                if "accounts.google.com" not in probe_url and probe.status_code < 400:
+                                    captured_cookies = silent_cookies
+                                    auth_source = "twin_bridge"
+                                    bridge_session_meta = tb_sess
+                                    m_email = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", probe.text[:60000])
+                                    detected_email = str(tb_sess.get("profile_email") or (m_email.group(0) if m_email else "") or "")
+                        except Exception:
+                            pass
+                        if not captured_cookies:
+                            # Check any already-open Chat tab without opening a duplicate
+                            try:
+                                tabs_res = tb_client.dispatch("tabs.list", {"domain": "chat.google.com"})
+                                open_tabs = (tabs_res or {}).get("tabs") or []
+                                if open_tabs and open_tabs[0].get("id"):
+                                    em_res = tb_client.dispatch(
+                                        "scripting.action",
+                                        {"tabId": int(open_tabs[0]["id"]), "action": "detect_google_chat_email"},
+                                    )
+                                    detected_email = str(((em_res or {}).get("result") or {}).get("email") or tb_sess.get("profile_email") or "")
+                                    captured_cookies = silent_cookies
+                                    auth_source = "twin_bridge"
+                                    bridge_session_meta = tb_sess
+                            except Exception:
+                                pass
+
+                    if not captured_cookies and (not headless or existing_auth_source in ("twin_bridge", "live_browser_cdp")):
+                        _ctx, tb_page, opened_new = tb_client.open_context_and_page(
+                            target_url,
+                            match_prefixes=["https://chat.google.com", "https://mail.google.com/chat"],
+                            activate=not headless,
+                            service_name="Roshi Google Chat",
+                            status_text="Refreshing Google Chat session…" if headless else "Waiting for Google Chat sign-in…",
+                        )
+                        try:
+                            poll_limit = min(int(timeout_seconds), 15) if headless else max(12, int(timeout_seconds))
+                            deadline = time.time() + max(5, poll_limit)
+                            while time.time() < deadline:
+                                cur_u = tb_page.url or ""
+                                c_list = tb_client.get_cookies(domains=chat_domains)
+                                c_map = {c["name"]: c["value"] for c in c_list if c.get("name")}
+                                if (
+                                    ("chat.google.com" in cur_u or "mail.google.com/chat" in cur_u)
+                                    and "accounts.google.com" not in cur_u
+                                    and any(k in c_map for k in SAPISID_COOKIE_NAMES)
+                                ):
+                                    tb_page.set_indicator("Verified! Capturing session…", mode="active", service_name="Roshi Google Chat")
+                                    tb_page.wait_for_timeout(1200)
+                                    try:
+                                        em_out = tb_page.scripting_action("detect_google_chat_email") or {}
+                                        detected_email = str(em_out.get("email") or tb_sess.get("profile_email") or "")
+                                    except Exception:
+                                        detected_email = str(tb_sess.get("profile_email") or "")
+                                    captured_cookies = tb_client.get_cookies(domains=chat_domains)
+                                    auth_source = "twin_bridge"
+                                    bridge_session_meta = tb_sess
+                                    break
+                                if headless and "accounts.google.com" in cur_u:
+                                    break
+                                tb_page.wait_for_timeout(1200)
+                        finally:
+                            tb_page.clear_indicator()
+                            if opened_new:
+                                tb_page.close()
+        except TwinBridgeUnavailableError:
+            captured_cookies = []
+        except Exception:
+            captured_cookies = []
 
     live_cdp = None
-    if not headless and use_live_browser is not False:
-        bid_str = str(chosen_browser.get("id") or "")
+    allow_live_cdp = (
+        use_live_browser is not False
+        and existing_auth_source != "isolated_profile"
+        and (
+            not headless
+            or existing_auth_source in ("live_browser_cdp", "twin_bridge")
+            or detect_live_browser_cdp(bid_str) is not None
+        )
+    )
+    if not captured_cookies and allow_live_cdp:
         live_cdp = detect_live_browser_cdp(bid_str)
-        if live_cdp is None:
-            live_cdp = _wake_live_browser_for_cdp(bid_str, wake_url=target_url, state_dir=store.state_dir)
+        if live_cdp is None and (not headless or existing_auth_source in ("live_browser_cdp", "twin_bridge")):
+            live_cdp = _wake_live_browser_for_cdp(
+                bid_str,
+                wake_url=target_url,
+                state_dir=store.state_dir,
+                profile_directory=target_chrome_prof,
+                account_hint=acct_hint or None,
+            )
         if use_live_browser is True and live_cdp is None:
             setup_guide = open_remote_debugging_setup(
                 str(chosen_browser.get("id") or ""),
                 state_dir=store.state_dir,
+                force_open=True,
             )
             return {
                 "status": "needs_remote_debugging_toggle",
@@ -2091,85 +2438,122 @@ def browser_login_web_session(
                 ),
             }
 
-    with _account_wizard_lock(acct_dir):
-        with sync_playwright() as p:
-            if live_cdp is not None:
-                cdp_browser = p.chromium.connect_over_cdp(
-                    str(live_cdp["ws_url"]),
-                    timeout=60_000,
-                )
-                page = None
-                opened_temp_tab = False
-                try:
-                    context = cdp_browser.contexts[0] if cdp_browser.contexts else cdp_browser.new_context()
-                    existing_pages = list(getattr(context, "pages", []) or [])
-                    reusable = next(
-                        (pg for pg in existing_pages if str(getattr(pg, "url", "") or "").startswith(target_url)),
-                        None,
-                    )
-                    if reusable is not None:
-                        page = reusable
-                    else:
-                        page = context.new_page()
-                        opened_temp_tab = True
-                    try:
-                        page.bring_to_front()
-                    except Exception:
-                        pass
-                    if opened_temp_tab or not str(getattr(page, "url", "") or "").startswith(target_url):
-                        page.goto(target_url, wait_until="domcontentloaded", timeout=35_000)
-                    captured_cookies, detected_email = _poll_google_chat_session(
-                        context,
-                        page,
-                        headless=False,
-                        timeout_seconds=timeout_seconds,
-                    )
-                    auth_source = "live_browser_cdp"
-                finally:
-                    if page is not None and opened_temp_tab:
-                        try:
-                            other_pages = [
-                                pg for pg in (getattr(context, "pages", []) or [])
-                                if pg is not page and str(getattr(pg, "url", "") or "") != "about:blank"
-                            ]
-                            if other_pages or not getattr(context, "pages", None):
-                                page.close()
-                            else:
-                                page.goto("https://roshi.chat.local/", wait_until="domcontentloaded", timeout=10_000)
-                        except Exception:
-                            pass
-                    try:
-                        cdp_browser.close()
-                    except Exception:
-                        pass
-            else:
-                launch_kwargs: dict[str, Any] = {
-                    "user_data_dir": str(profile_dir),
-                    "headless": bool(headless),
-                    "ignore_default_args": ["--enable-automation", "--no-sandbox"],
-                }
-                if channel:
-                    launch_kwargs["channel"] = channel
-                elif browser_path and Path(browser_path).is_file():
-                    launch_kwargs["executable_path"] = browser_path
-                try:
-                    context = p.chromium.launch_persistent_context(**launch_kwargs)
-                except Exception:
-                    launch_kwargs.pop("channel", None)
-                    launch_kwargs.pop("executable_path", None)
-                    context = p.chromium.launch_persistent_context(**launch_kwargs)
+    if not captured_cookies:
+        from .tab_indicator import clear_agent_control_indicator, set_agent_control_indicator
 
-                try:
-                    page = context.pages[0] if context.pages else context.new_page()
-                    page.goto(target_url, wait_until="domcontentloaded", timeout=35_000)
-                    captured_cookies, detected_email = _poll_google_chat_session(
-                        context,
-                        page,
-                        headless=bool(headless),
-                        timeout_seconds=timeout_seconds,
-                    )
-                finally:
-                    context.close()
+        with _account_wizard_lock(acct_dir):
+            saved_proxy_env: dict[str, str] = {}
+            for pvar in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+                if pvar in os.environ:
+                    saved_proxy_env[pvar] = os.environ.pop(pvar)
+            try:
+                with sync_playwright() as p:
+                    if live_cdp is not None:
+                        bring_browser_window_to_front(bid_str, state_dir=store.state_dir)
+                        try:
+                            cdp_browser = p.chromium.connect_over_cdp(
+                                str(live_cdp["ws_url"]),
+                                timeout=60_000,
+                            )
+                        except Exception as exc:
+                            err_low = str(exc).lower()
+                            if any(tok in err_low for tok in ("403", "forbidden", "websocket", "refused", "timeout", "rejected")):
+                                guide = open_remote_debugging_setup(
+                                    bid_str,
+                                    state_dir=store.state_dir,
+                                    force_open=True,
+                                )
+                                raise PermissionError(
+                                    f"{guide['browser_name']} rejected the live CDP attach (approval required / 403). "
+                                    f"Automatically opened {guide['inspect_url']} — verify 'Allow remote debugging for this browser instance' "
+                                    "is checked, then retry and click 'Allow' when prompted."
+                                ) from exc
+                            raise
+                        page = None
+                        opened_temp_tab = False
+                        try:
+                            context = cdp_browser.contexts[0] if cdp_browser.contexts else cdp_browser.new_context()
+                            existing_pages = list(getattr(context, "pages", []) or [])
+                            reusable = next(
+                                (pg for pg in existing_pages if str(getattr(pg, "url", "") or "").startswith(target_url)),
+                                None,
+                            )
+                            if reusable is not None:
+                                page = reusable
+                            else:
+                                page = context.new_page()
+                                opened_temp_tab = True
+                            if not headless:
+                                try:
+                                    page.bring_to_front()
+                                except Exception:
+                                    pass
+                            if opened_temp_tab or not str(getattr(page, "url", "") or "").startswith(target_url):
+                                page.goto(target_url, wait_until="domcontentloaded", timeout=35_000)
+                            set_agent_control_indicator(
+                                page,
+                                "Refreshing Google Chat session…" if headless else "Waiting for Google Chat sign-in…",
+                                mode="active",
+                            )
+                            captured_cookies, detected_email = _poll_google_chat_session(
+                                context,
+                                page,
+                                headless=bool(headless),
+                                timeout_seconds=timeout_seconds,
+                            )
+                            auth_source = "live_browser_cdp"
+                        finally:
+                            if page is not None:
+                                try:
+                                    clear_agent_control_indicator(page)
+                                except Exception:
+                                    pass
+                            if page is not None and opened_temp_tab:
+                                try:
+                                    other_pages = [
+                                        pg for pg in (getattr(context, "pages", []) or [])
+                                        if pg is not page and str(getattr(pg, "url", "") or "") != "about:blank"
+                                    ]
+                                    if other_pages or not getattr(context, "pages", None):
+                                        page.close()
+                                    else:
+                                        page.goto("https://roshi.chat.local/", wait_until="domcontentloaded", timeout=10_000)
+                                except Exception:
+                                    pass
+                            try:
+                                cdp_browser.close()
+                            except Exception:
+                                pass
+                    else:
+                        launch_kwargs: dict[str, Any] = {
+                            "user_data_dir": str(profile_dir),
+                            "headless": bool(headless),
+                            "ignore_default_args": ["--enable-automation", "--no-sandbox"],
+                        }
+                        if channel:
+                            launch_kwargs["channel"] = channel
+                        elif browser_path and Path(browser_path).is_file():
+                            launch_kwargs["executable_path"] = browser_path
+                        try:
+                            context = p.chromium.launch_persistent_context(**launch_kwargs)
+                        except Exception:
+                            launch_kwargs.pop("channel", None)
+                            launch_kwargs.pop("executable_path", None)
+                            context = p.chromium.launch_persistent_context(**launch_kwargs)
+
+                        try:
+                            page = context.pages[0] if context.pages else context.new_page()
+                            page.goto(target_url, wait_until="domcontentloaded", timeout=35_000)
+                            captured_cookies, detected_email = _poll_google_chat_session(
+                                context,
+                                page,
+                                headless=bool(headless),
+                                timeout_seconds=timeout_seconds,
+                            )
+                        finally:
+                            context.close()
+            finally:
+                os.environ.update(saved_proxy_env)
 
     if not captured_cookies:
         mode_note = "headless refresh" if headless else "interactive sign-in"
@@ -2191,6 +2575,23 @@ def browser_login_web_session(
     merged_extra = dict(existing_profile.extra) if (existing_profile and isinstance(existing_profile.extra, dict)) else {}
     merged_extra["browser"] = chosen_browser["id"]
     merged_extra["auth_source"] = auth_source
+    if bridge_session_meta and bridge_session_meta.get("profile_directory"):
+        merged_extra["chrome_profile_directory"] = str(bridge_session_meta["profile_directory"])
+    elif target_chrome_prof:
+        merged_extra["chrome_profile_directory"] = str(target_chrome_prof)
+    elif auth_source == "live_browser_cdp" and final_email:
+        try:
+            from .browser_profiles import resolve_profile_for_account
+
+            resolved_prof = resolve_profile_for_account(
+                account_hint=final_email,
+                browser_id=bid_str,
+                mcp_id="roshi-google-chat-mcp",
+            )
+            if resolved_prof.get("profile_directory"):
+                merged_extra["chrome_profile_directory"] = str(resolved_prof["profile_directory"])
+        except Exception:
+            pass
     profile = AccountProfile(
         alias=final_alias,
         mode="web",
