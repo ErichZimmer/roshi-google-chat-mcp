@@ -353,6 +353,7 @@ class GoogleChatClient:
         *,
         target_url: str | None = None,
         status_text: str = "Agent Active",
+        allow_fresh_tab_retry: bool = False,
     ) -> _T:
         """Execute `callback(context, page, transport)` via TWiN's Bridge -> Live Chrome CDP -> headless fallback."""
         home_url = target_url or self._web_url(profile)
@@ -367,6 +368,7 @@ class GoogleChatClient:
                     keep_watching_badge=True,
                     profile_directory=self._saved_chrome_profile_for(profile),
                     account_hint=self._account_hint_for(profile),
+                    allow_fresh_tab_retry=allow_fresh_tab_retry,
                 )
             except LiveBrowserUnavailableError:
                 pass
@@ -1615,6 +1617,55 @@ class GoogleChatClient:
             )
         return messages
 
+    def _has_unsaved_chat_state(self, page: Any) -> bool:
+        """Return True if the active Google Chat tab has unsaved composer text or an open voice recorder."""
+        try:
+            res = page.evaluate(
+                """() => {
+                    if (document.querySelector('[aria-label="Audio Recording Dialog"]')) return true;
+                    const boxes = Array.from(document.querySelectorAll('[role="textbox"][contenteditable="true"]'));
+                    return boxes.some(b => (b.innerText || b.textContent || '').trim().length > 0);
+                }"""
+            )
+            return bool(res)
+        except Exception:
+            return False
+
+    def _spa_click_space(self, page: Any, slug: str, group_candidates: list[str]) -> bool:
+        """Switch Google Chat spaces inside the SPA (zero full-page unload / zero beforeunload dialog)."""
+        for gid in group_candidates:
+            try:
+                loc = page.locator(f'[data-group-id="{gid}"]').first
+                if loc.count() > 0 and loc.is_visible():
+                    loc.click(timeout=5_000)
+                    page.wait_for_timeout(1500)
+                    return True
+            except Exception:
+                continue
+
+        # Secondary SPA click via DOM query (covers DM/space links and suffix-matched data-group-id rows)
+        try:
+            clicked = page.evaluate(
+                """(slug) => {
+                    if (!slug) return false;
+                    const direct = document.querySelector(
+                        `[data-group-id$="/${slug}"], a[href*="/${slug}"]`
+                    );
+                    if (direct && typeof direct.click === 'function') {
+                        direct.click();
+                        return true;
+                    }
+                    return false;
+                }""",
+                slug,
+            )
+            if clicked:
+                page.wait_for_timeout(1500)
+                return True
+        except Exception:
+            pass
+        return False
+
     def _navigate_web_space(
         self,
         page: Any,
@@ -1624,24 +1675,36 @@ class GoogleChatClient:
         web_group_id: str = "",
         space_type: str = "",
     ) -> None:
-        slug = space_id.replace("spaces/", "")
+        slug = space_id.replace("spaces/", "").strip()
+        if slug and slug in self._current_page_href(page):
+            return
+
         group_candidates = [g for g in (web_group_id, f"space/{slug}", f"dm/{slug}", f"room/{slug}") if g]
-        for gid in group_candidates:
-            try:
-                loc = page.locator(f'[data-group-id="{gid}"]').first
-                if loc.count() > 0 and loc.is_visible():
-                    loc.click(timeout=5_000)
-                    page.wait_for_timeout(2500)
+        if self._spa_click_space(page, slug, group_candidates):
+            # Confirm SPA URL transition cleanly without hard-reloading the page
+            for _ in range(6):
+                if slug in self._current_page_href(page):
                     return
-            except Exception:
-                continue
+                page.wait_for_timeout(350)
+            return
+
+        # Hard navigation fallback (only when space isn't present in the live SPA sidebar).
+        # Avoid triggering Chrome's native "Leave site?" beforeunload modal on a dirty tab!
+        if self._has_unsaved_chat_state(page):
+            raise RuntimeError(
+                "beforeunload guard: current Google Chat tab has unsaved composer/recording state; "
+                "refusing hard reload over dirty tab."
+            )
         route = "dm" if (space_type == "DIRECT_MESSAGE" or web_group_id.startswith("dm/")) else "chat"
         page.goto(
             f"{CHAT_WEB_ORIGIN}/u/{int(profile.authuser)}/app/{route}/{slug}",
             wait_until="domcontentloaded",
             timeout=35_000,
         )
-        page.wait_for_timeout(4500)
+        resp_fn = getattr(page, "is_responsive", None)
+        if callable(resp_fn) and not resp_fn(timeout=4.0):
+            raise RuntimeError("beforeunload modal dialog blocked Google Chat tab navigation.")
+        page.wait_for_timeout(2500)
 
     def _ensure_chat_loaded(
         self,
@@ -1654,14 +1717,21 @@ class GoogleChatClient:
     ) -> None:
         """Navigate to Google Chat if needed, wait briefly for SPA readiness, and verify authentication."""
         home_url = self._web_url(profile)
-        cur_url = str(getattr(page, "url", "") or "")
+        cur_url = self._current_page_href(page) or str(getattr(page, "url", "") or "")
         u_prefix = f"/u/{int(profile.authuser)}"
         on_chat = (
             ("chat.google.com" in cur_url and (u_prefix in cur_url or int(profile.authuser) == 0))
             or ("mail.google.com/chat" in cur_url and (u_prefix in cur_url or int(profile.authuser) == 0))
         ) and "accounts.google.com" not in cur_url
         if force_home or not on_chat:
+            if on_chat and force_home and self._has_unsaved_chat_state(page):
+                raise RuntimeError(
+                    "beforeunload guard: current Google Chat tab has unsaved composer/recording state."
+                )
             page.goto(home_url, wait_until="domcontentloaded", timeout=35_000)
+            resp_fn = getattr(page, "is_responsive", None)
+            if callable(resp_fn) and not resp_fn(timeout=4.0):
+                raise RuntimeError("beforeunload modal dialog blocked Google Chat tab navigation.")
             deadline = time.monotonic() + 8.5
             while time.monotonic() < deadline:
                 cur_u = str(getattr(page, "url", "") or "")
@@ -1883,6 +1953,7 @@ class GoogleChatClient:
             profile,
             _op,
             status_text=f"Syncing {profile.alias}…",
+            allow_fresh_tab_retry=True,
         )
 
     def _ensure_web_session_authenticated(
@@ -1957,6 +2028,7 @@ class GoogleChatClient:
             profile,
             _op,
             status_text=f"Listing spaces for {profile.alias}…",
+            allow_fresh_tab_retry=True,
         )
 
     def _web_fetch_messages(
@@ -2011,10 +2083,18 @@ class GoogleChatClient:
             self._persist_context_cookies(context, profile)
             return messages
 
+        target_space_url: str | None = None
+        if space_id.startswith("spaces/"):
+            slug = space_id.replace("spaces/", "").strip()
+            if slug:
+                target_space_url = f"{CHAT_WEB_ORIGIN}/u/{int(profile.authuser)}/app/chat/{slug}"
+
         return self._run_web_page(
             profile,
             _op,
+            target_url=target_space_url,
             status_text=f"Reading {space_name or space_id}…",
+            allow_fresh_tab_retry=True,
         )
 
     @staticmethod
@@ -2445,6 +2525,7 @@ class GoogleChatClient:
             profile,
             _op,
             status_text=f"Capturing voice audio in {space_id}…",
+            allow_fresh_tab_retry=True,
         )
         resolved_id = str(dl["resolved_id"])
         resolved_name = str(dl["resolved_name"])

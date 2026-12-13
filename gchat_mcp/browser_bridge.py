@@ -38,6 +38,28 @@ class LiveBrowserUnavailableError(RuntimeError):
     """Raised when no desktop Chromium browser is available for live attach (allows headless fallback)."""
 
 
+def _is_tab_wedged_error(exc: Exception) -> bool:
+    """Return True when an exception indicates a tab is wedged, closed, or blocked by a modal dialog."""
+    msg = str(exc or "").lower()
+    return any(
+        tok in msg
+        for tok in (
+            "timed out",
+            "timeout",
+            "cdp.evaluate",
+            "scripting.action",
+            "no tab with id",
+            "target closed",
+            "detached",
+            "beforeunload",
+            "modal dialog",
+            "unresponsive",
+            "receiving end does not exist",
+            "cannot access contents",
+        )
+    )
+
+
 class PersistentCDPBridge:
     """Single-thread persistent Playwright CDP + TWiN's Bridge session broker."""
 
@@ -304,12 +326,14 @@ class PersistentCDPBridge:
         keep_watching_badge: bool,
         profile_directory: str | None,
         account_hint: str | None,
+        allow_fresh_tab_retry: bool = False,
     ) -> tuple[bool, Any]:
         """Try executing `callback(context, page, 'twin_bridge')` through TWiN's Bridge MV3 extension first."""
         try:
             from .twin_bridge_client import (
                 TwinBridgeClient,
                 TwinBridgeInstalledButUnavailableError,
+                _cdp_fallback_forced_by_env,
                 ensure_twin_bridge_session,
             )
         except Exception:
@@ -335,8 +359,6 @@ class PersistentCDPBridge:
             account_hint=account_hint or "",
         )
         if not tb_client.ping(timeout=3.0):
-            from .twin_bridge_client import _cdp_fallback_forced_by_env
-
             if _cdp_fallback_forced_by_env():
                 return False, None
             raise TwinBridgeInstalledButUnavailableError(
@@ -344,49 +366,97 @@ class PersistentCDPBridge:
                 "not falling back to Chrome remote debugging."
             )
 
-        try:
+        excluded_tab_ids: set[int] = set()
+        match_prefixes = [f"{CHAT_WEB_ORIGIN}/", "https://mail.google.com/chat"]
+
+        def _acquire_tab(*, force_new: bool = False) -> tuple[Any, Any, bool]:
             if (
-                self._tb_page is not None
+                not force_new
+                and self._tb_page is not None
                 and self._tb_ctx is not None
                 and self._tb_session_id == str(sess.get("session_id") or "")
                 and not self._tb_page.is_closed()
             ):
-                tb_ctx, tb_page = self._tb_ctx, self._tb_page
-            else:
-                tb_ctx, tb_page, _ = tb_client.open_context_and_page(
-                    target_url,
-                    match_prefixes=[f"{CHAT_WEB_ORIGIN}/", "https://mail.google.com/chat"],
-                    activate=False,
-                    service_name="Roshi Chat",
-                    status_text=status_text,
-                )
-            self._tb_session_id = str(tb_client.session_id or sess.get("session_id") or "")
-            self._tb_ctx = tb_ctx
-            self._tb_page = tb_page
-            self._cdp_browser_id = str(sess.get("browser") or browser_id)
-            if not self._connected_at:
-                self._connected_at = time.time()
-            self._last_used_at = time.time()
-            self._reuse_count += 1
+                cached_tid = int(getattr(self._tb_page, "tab_id", 0) or 0)
+                if cached_tid not in excluded_tab_ids:
+                    resp_fn = getattr(self._tb_page, "is_responsive", None)
+                    if not callable(resp_fn) or resp_fn(timeout=3.5):
+                        return self._tb_ctx, self._tb_page, False
+                    if cached_tid > 0:
+                        excluded_tab_ids.add(cached_tid)
+                self._tb_page = None
+                self._tb_ctx = None
+
+            open_kwargs: dict[str, Any] = {
+                "match_prefixes": match_prefixes,
+                "activate": False,
+                "service_name": "Roshi Chat",
+                "status_text": status_text,
+            }
+            if excluded_tab_ids:
+                open_kwargs["exclude_tab_ids"] = excluded_tab_ids
+            if force_new:
+                open_kwargs["force_new"] = True
+            return tb_client.open_context_and_page(target_url, **open_kwargs)
+
+        opened_new = False
+        try:
+            tb_ctx, tb_page, opened_new = _acquire_tab(force_new=False)
         except TwinBridgeInstalledButUnavailableError:
             self._tb_page = None
             self._tb_ctx = None
             raise
-        except Exception:
+        except Exception as first_open_exc:
+            # If opening/reusing an existing tab failed (e.g., wedged modal dialog), retry once with a fresh tab.
             self._tb_page = None
             self._tb_ctx = None
-            return False, None
+            try:
+                tb_ctx, tb_page, opened_new = _acquire_tab(force_new=True)
+            except TwinBridgeInstalledButUnavailableError:
+                raise
+            except Exception as fresh_exc:
+                if _cdp_fallback_forced_by_env():
+                    return False, None
+                raise TwinBridgeInstalledButUnavailableError(
+                    f"TWiN's Bridge is connected for {browser_id}, but could not open a healthy Google Chat tab "
+                    f"({fresh_exc or first_open_exc}); refusing to fall back to Chrome's remote debugging prompt."
+                ) from fresh_exc
+
+        self._tb_session_id = str(tb_client.session_id or sess.get("session_id") or "")
+        self._tb_ctx = tb_ctx
+        self._tb_page = tb_page
+        self._cdp_browser_id = str(sess.get("browser") or browser_id)
+        if not self._connected_at:
+            self._connected_at = time.time()
+        self._last_used_at = time.time()
+        self._reuse_count += 1
 
         set_agent_control_indicator(tb_page, status_text, mode="active")
         try:
             result = callback(tb_ctx, tb_page, "twin_bridge")
             return True, result
+        except Exception as cb_exc:
+            if allow_fresh_tab_retry and not opened_new and _is_tab_wedged_error(cb_exc):
+                bad_tid = int(getattr(tb_page, "tab_id", 0) or 0)
+                if bad_tid > 0:
+                    excluded_tab_ids.add(bad_tid)
+                self._tb_page = None
+                self._tb_ctx = None
+                tb_ctx, tb_page, _ = _acquire_tab(force_new=True)
+                self._tb_session_id = str(tb_client.session_id or sess.get("session_id") or "")
+                self._tb_ctx = tb_ctx
+                self._tb_page = tb_page
+                set_agent_control_indicator(tb_page, status_text, mode="active")
+                result = callback(tb_ctx, tb_page, "twin_bridge")
+                return True, result
+            raise
         finally:
             try:
-                if keep_watching_badge:
-                    set_agent_control_indicator(tb_page, "Connected · Ready", mode="watching")
-                else:
-                    clear_agent_control_indicator(tb_page)
+                if self._tb_page is not None:
+                    if keep_watching_badge:
+                        set_agent_control_indicator(self._tb_page, "Connected · Ready", mode="watching")
+                    else:
+                        clear_agent_control_indicator(self._tb_page)
             except Exception:
                 pass
 
@@ -401,6 +471,7 @@ class PersistentCDPBridge:
         timeout: float = 300.0,
         profile_directory: str | None = None,
         account_hint: str | None = None,
+        allow_fresh_tab_retry: bool = False,
     ) -> Any:
         """Run `callback(context, page, transport)` via TWiN's Bridge when responsive, else persistent CDP."""
         handled, tb_result = self._run_via_twin_bridge(
@@ -411,6 +482,7 @@ class PersistentCDPBridge:
             keep_watching_badge=keep_watching_badge,
             profile_directory=profile_directory,
             account_hint=account_hint,
+            allow_fresh_tab_retry=allow_fresh_tab_retry,
         )
         if handled:
             return tb_result

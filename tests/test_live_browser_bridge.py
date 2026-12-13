@@ -316,3 +316,155 @@ def test_hosting_bridge_endpoints_and_loopback_guard(tmp_path: Path) -> None:
                 assert body_ex["result"]["count"] == 1
     finally:
         mgr.stop()
+
+
+def test_twin_bridge_open_context_skips_wedged_loading_tab_and_opens_fresh_when_all_blocked() -> None:
+    client = twin_bridge_client.TwinBridgeClient(mcp_id="test", session_id="s1")
+
+    # Case 1: First matching tab is wedged in status="loading"; second tab is healthy "complete" -> pick second!
+    def _dispatch_pick_healthy(action: str, params: dict[str, Any] | None = None, **_: Any) -> Any:
+        if action == "tabs.list":
+            return {
+                "tabs": [
+                    {"id": 101, "url": "https://chat.google.com/app/chat/STUCK", "status": "loading", "active": False},
+                    {"id": 102, "url": "https://chat.google.com/app/chat/GOOD", "status": "complete", "active": True},
+                ]
+            }
+        if action == "scripting.action" and (params or {}).get("tabId") == 102:
+            return {"result": {"url": "https://chat.google.com/app/chat/GOOD", "readyState": "complete"}}
+        if action == "indicator.set":
+            return {"ok": True}
+        raise AssertionError(f"Unexpected dispatch: {action} {params}")
+
+    with mock.patch.object(client, "dispatch", side_effect=_dispatch_pick_healthy):
+        _ctx, page, opened_new = client.open_context_and_page(
+            "https://chat.google.com/u/0/",
+            match_prefixes=["https://chat.google.com/"],
+            activate=False,
+        )
+        assert page.tab_id == 102
+        assert opened_new is False
+
+    # Case 2: Every matching tab is wedged/unresponsive (e.g., beforeunload modal) -> force_new opens tab 205!
+    ensure_calls: list[dict[str, Any]] = []
+
+    def _dispatch_all_wedged(action: str, params: dict[str, Any] | None = None, **_: Any) -> Any:
+        if action == "tabs.list":
+            return {
+                "tabs": [
+                    {"id": 101, "url": "https://chat.google.com/app/chat/STUCK1", "status": "loading", "active": False},
+                    {"id": 102, "url": "https://chat.google.com/app/chat/STUCK2", "status": "complete", "active": True},
+                ]
+            }
+        if action == "scripting.action":
+            raise RuntimeError("TWiN's Bridge timed out waiting for 'scripting.action' after 3.5s.")
+        if action == "tabs.ensure":
+            ensure_calls.append(dict(params or {}))
+            return {"tab": {"id": 205, "url": "https://chat.google.com/u/0/", "status": "complete"}, "opened_new": True}
+        raise AssertionError(f"Unexpected dispatch: {action} {params}")
+
+    with mock.patch.object(client, "dispatch", side_effect=_dispatch_all_wedged):
+        _ctx, page, opened_new = client.open_context_and_page(
+            "https://chat.google.com/u/0/",
+            match_prefixes=["https://chat.google.com/"],
+            activate=False,
+        )
+        assert page.tab_id == 205
+        assert opened_new is True
+        assert len(ensure_calls) == 1
+        assert ensure_calls[0]["force_new"] is True
+        assert ensure_calls[0]["match_prefixes"] == ["__never_reuse__"]
+        assert set(ensure_calls[0]["exclude_tab_ids"]) == {101, 102}
+
+
+def test_persistent_bridge_recovers_from_wedged_tab_without_cdp_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ROSHI_ALLOW_CDP_FALLBACK", raising=False)
+    bridge = PersistentCDPBridge(state_dir=tmp_path)
+
+    wedged_page = mock.MagicMock()
+    wedged_page.tab_id = 101
+    wedged_page.is_closed.return_value = False
+    wedged_page.is_responsive.return_value = True
+
+    fresh_page = mock.MagicMock()
+    fresh_page.tab_id = 202
+    fresh_page.is_closed.return_value = False
+    fresh_page.is_responsive.return_value = True
+
+    fake_ctx = mock.MagicMock()
+    open_calls: list[dict[str, Any]] = []
+
+    def _fake_open(_url: str, **kwargs: Any) -> tuple[Any, Any, bool]:
+        open_calls.append(dict(kwargs))
+        if kwargs.get("force_new"):
+            return fake_ctx, fresh_page, True
+        return fake_ctx, wedged_page, False
+
+    seen_tabs: list[int] = []
+
+    def _cb(_ctx: Any, pg: Any, transport: str) -> dict[str, Any]:
+        seen_tabs.append(pg.tab_id)
+        if pg.tab_id == 101:
+            raise RuntimeError("TWiN's Bridge timed out waiting for 'cdp.evaluate' after 45s.")
+        return {"ok": True, "tab_id": pg.tab_id, "transport": transport}
+
+    with (
+        mock.patch.object(twin_bridge_client, "ensure_twin_bridge_session", return_value={"session_id": "s1", "browser": "chrome", "profile_directory": "Profile 12"}),
+        mock.patch.object(twin_bridge_client.TwinBridgeClient, "ping", return_value=True),
+        mock.patch.object(twin_bridge_client.TwinBridgeClient, "open_context_and_page", side_effect=_fake_open),
+        mock.patch.object(bridge, "_start_playwright_clean") as mock_pw,
+        mock.patch("gchat_mcp.browser_bridge.set_agent_control_indicator"),
+    ):
+        res = bridge.run_on_live_tab(
+            "chrome",
+            _cb,
+            target_url="https://chat.google.com/u/0/",
+            profile_directory="Profile 12",
+            account_hint="kit@example.com",
+            allow_fresh_tab_retry=True,
+        )
+        assert res == {"ok": True, "tab_id": 202, "transport": "twin_bridge"}
+        assert seen_tabs == [101, 202]
+        assert len(open_calls) == 2
+        assert open_calls[1].get("force_new") is True
+        assert 101 in (open_calls[1].get("exclude_tab_ids") or set())
+        # Must NEVER fall back to Playwright connect_over_cdp ("Allow remote debugging?" dialog)!
+        mock_pw.assert_not_called()
+    bridge.close()
+
+
+def test_navigate_web_space_skips_goto_when_already_on_space_or_dirty(tmp_path: Path) -> None:
+    store = auth.AccountStore(state_dir=tmp_path / "state")
+    pol = policy.PrivacyPolicy(path=tmp_path / "state" / "privacy_policy.json")
+    chat_vault = vault.ChatVault(vault_dir=tmp_path / "vault", policy=pol)
+    prof = auth.AccountProfile(alias="kit_gmail", mode="web", email="kit@example.com")
+    client = GoogleChatClient(store=store, policy=pol, vault=chat_vault, allow_daemon_proxy=False)
+
+    # 1. Already on target space -> zero click, zero goto!
+    same_page = mock.MagicMock()
+    same_page.evaluate.return_value = "https://chat.google.com/app/chat/AAQArJOD54w"
+    client._navigate_web_space(same_page, prof, "spaces/AAQArJOD54w")
+    same_page.goto.assert_not_called()
+
+    # 2. Different space, not in sidebar, but tab has unsaved composer text -> refuse hard goto!
+    dirty_page = mock.MagicMock()
+    dirty_loc = mock.MagicMock()
+    dirty_loc.count.return_value = 0
+    dirty_page.locator.return_value.first = dirty_loc
+
+    def _dirty_eval(script: str, _arg: Any = None) -> Any:
+        s = str(script)
+        if "location.href" in s:
+            return "https://chat.google.com/app/chat/OTHER"
+        if "data-group-id$=" in s:
+            return False
+        if "Audio Recording Dialog" in s:
+            return True
+        return None
+
+    dirty_page.evaluate.side_effect = _dirty_eval
+    with pytest.raises(RuntimeError, match="beforeunload guard"):
+        client._navigate_web_space(dirty_page, prof, "spaces/NEWROOM")
+    dirty_page.goto.assert_not_called()

@@ -512,6 +512,19 @@ class TwinBridgeClient:
         )
         return sanitize_playwright_cookies((res or {}).get("cookies") or [])
 
+    def is_tab_responsive(self, tab_id: int, *, timeout: float = 3.5) -> bool:
+        """Fast non-debugger liveness probe; returns False when a tab is wedged or blocked by a modal dialog."""
+        try:
+            res = self.dispatch(
+                "scripting.action",
+                {"tabId": int(tab_id), "action": "page_info"},
+                timeout=timeout,
+            )
+            info = (res or {}).get("result")
+            return isinstance(info, dict) and bool(info.get("url") or info.get("readyState"))
+        except Exception:
+            return False
+
     def ensure_tab(
         self,
         url: str,
@@ -520,18 +533,25 @@ class TwinBridgeClient:
         activate: bool = True,
         navigate_if_different: bool = False,
         indicator: dict[str, Any] | None = None,
+        exclude_tab_ids: list[int] | set[int] | None = None,
+        force_new: bool = False,
         timeout: float = 40.0,
     ) -> tuple[dict[str, Any], bool]:
+        payload: dict[str, Any] = {
+            "url": url,
+            "match_prefixes": ["__never_reuse__"] if force_new else match_prefixes,
+            "activate": activate,
+            "navigate_if_different": navigate_if_different,
+            "indicator": indicator,
+            "timeout_ms": int(timeout * 1000),
+        }
+        if force_new:
+            payload["force_new"] = True
+        if exclude_tab_ids:
+            payload["exclude_tab_ids"] = [int(x) for x in exclude_tab_ids if int(x) > 0]
         res = self.dispatch(
             "tabs.ensure",
-            {
-                "url": url,
-                "match_prefixes": match_prefixes,
-                "activate": activate,
-                "navigate_if_different": navigate_if_different,
-                "indicator": indicator,
-                "timeout_ms": int(timeout * 1000),
-            },
+            payload,
             timeout=timeout + 5.0,
         )
         tab = (res or {}).get("tab") or {}
@@ -545,16 +565,80 @@ class TwinBridgeClient:
         activate: bool = True,
         service_name: str = "TWiN's Bridge",
         status_text: str = "Agent Active",
+        exclude_tab_ids: list[int] | set[int] | None = None,
+        force_new: bool = False,
+        probe_timeout: float = 3.5,
     ) -> tuple["TwinBridgeContext", "TwinBridgePage", bool]:
+        indicator = {
+            "serviceName": service_name,
+            "statusText": status_text,
+            "mode": "active",
+        }
+        excluded = {int(x) for x in (exclude_tab_ids or []) if int(x) > 0}
+        prefixes = [
+            str(p).lower()
+            for p in (match_prefixes or [target_url.split("#")[0].split("?")[0]])
+            if str(p).strip()
+        ]
+
+        if not force_new:
+            try:
+                listed = self.dispatch("tabs.list", {}, timeout=8.0) or {}
+                tabs = list(listed.get("tabs") or [])
+            except Exception:
+                tabs = []
+
+            candidates = [
+                t
+                for t in tabs
+                if t.get("id")
+                and int(t["id"]) not in excluded
+                and any(str(t.get("url") or "").lower().startswith(mp) for mp in prefixes)
+            ]
+            candidates.sort(
+                key=lambda t: (
+                    str(t.get("status") or "") == "complete",
+                    bool(t.get("active")),
+                    int(t.get("id") or 0),
+                ),
+                reverse=True,
+            )
+
+            for cand in candidates:
+                tid = int(cand["id"])
+                if str(cand.get("status") or "") != "complete":
+                    excluded.add(tid)
+                    continue
+                if self.is_tab_responsive(tid, timeout=probe_timeout):
+                    if activate:
+                        try:
+                            self.dispatch("tabs.activate", {"tabId": tid}, timeout=6.0)
+                        except Exception:
+                            pass
+                    try:
+                        self.dispatch(
+                            "indicator.set",
+                            {"tabId": tid, **indicator},
+                            timeout=6.0,
+                        )
+                    except Exception:
+                        pass
+                    ctx = TwinBridgeContext(self)
+                    page = TwinBridgePage(self, tid, initial_url=str(cand.get("url") or target_url))
+                    return ctx, page, False
+                excluded.add(tid)
+
+            # Every existing matching tab was wedged/unresponsive (or none existed): open a clean new tab!
+            if candidates:
+                force_new = True
+
         tab, opened_new = self.ensure_tab(
             target_url,
             match_prefixes=match_prefixes,
             activate=activate,
-            indicator={
-                "serviceName": service_name,
-                "statusText": status_text,
-                "mode": "active",
-            },
+            indicator=indicator,
+            exclude_tab_ids=excluded or None,
+            force_new=force_new,
         )
         ctx = TwinBridgeContext(self)
         page = TwinBridgePage(self, int(tab["id"]), initial_url=str(tab.get("url") or target_url))
@@ -850,12 +934,18 @@ class TwinBridgePage:
         except Exception:
             return False
 
-    def evaluate(self, script_or_fn: str, arg: Any = None) -> Any:
+    def is_responsive(self, *, timeout: float = 3.5) -> bool:
+        if self._closed:
+            return False
+        return self.client.is_tab_responsive(self.tab_id, timeout=timeout)
+
+    def evaluate(self, script_or_fn: str, arg: Any = None, *, timeout: float = 45.0) -> Any:
         expr = _js_call_expression(script_or_fn, arg)
         self._debugger_attached = True
         res = self.client.dispatch(
             "cdp.evaluate",
             {"tabId": self.tab_id, "expression": expr, "awaitPromise": True},
+            timeout=timeout,
         )
         return (res or {}).get("value")
 
