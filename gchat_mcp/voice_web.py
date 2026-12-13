@@ -223,6 +223,39 @@ def prepare_voice_audio_payload(
     }
 
 
+def _unwrap_cdp_eval_result(res: Any) -> Any:
+    """Unwrap both raw CDP Runtime.evaluate and TWiN's Bridge double-wrapped `{'result': {...}}` replies."""
+    cur = res
+    # TWiN's Bridge wraps `cdp.command` responses in `{'result': <cdp_payload>}`.
+    # Unwrap at most 2 outer result envelopes that contain a nested `result` or `exceptionDetails`.
+    for _ in range(2):
+        if not isinstance(cur, dict):
+            return cur
+        if cur.get("exceptionDetails"):
+            desc = (
+                ((cur["exceptionDetails"].get("exception") or {}).get("description"))
+                or cur["exceptionDetails"].get("text")
+                or "JavaScript exception during Runtime.evaluate"
+            )
+            raise RuntimeError(str(desc))
+        inner = cur.get("result")
+        if isinstance(inner, dict) and ("value" in inner or "result" in inner or "exceptionDetails" in inner):
+            cur = inner
+            continue
+        break
+    if isinstance(cur, dict):
+        if cur.get("exceptionDetails"):
+            desc = (
+                ((cur["exceptionDetails"].get("exception") or {}).get("description"))
+                or cur["exceptionDetails"].get("text")
+                or "JavaScript exception during Runtime.evaluate"
+            )
+            raise RuntimeError(str(desc))
+        if "value" in cur:
+            return cur["value"]
+    return cur
+
+
 def eval_with_user_gesture(page: Any, expression: str, *, timeout: float = 45.0) -> Any:
     """Evaluate an async JS expression with CDP `userGesture=True` (needed for AudioContext/gUM)."""
     # TWiN's Bridge page: dispatch CDP Runtime.evaluate directly with userGesture=True
@@ -243,19 +276,7 @@ def eval_with_user_gesture(page: Any, expression: str, *, timeout: float = 45.0)
             },
             timeout=timeout,
         )
-        if isinstance(res, dict):
-            if res.get("exceptionDetails"):
-                desc = (
-                    ((res["exceptionDetails"].get("exception") or {}).get("description"))
-                    or res["exceptionDetails"].get("text")
-                    or "JavaScript exception during Runtime.evaluate"
-                )
-                raise RuntimeError(str(desc))
-            if isinstance(res.get("result"), dict) and "value" in res["result"]:
-                return res["result"]["value"]
-            if "value" in res:
-                return res["value"]
-        return res
+        return _unwrap_cdp_eval_result(res)
 
     # Playwright live CDP page: use page.context.new_cdp_session(page)
     ctx = getattr(page, "context", None)
@@ -271,17 +292,7 @@ def eval_with_user_gesture(page: Any, expression: str, *, timeout: float = 45.0)
                     "returnByValue": True,
                 },
             )
-            if isinstance(res, dict):
-                if res.get("exceptionDetails"):
-                    desc = (
-                        ((res["exceptionDetails"].get("exception") or {}).get("description"))
-                        or res["exceptionDetails"].get("text")
-                        or "JavaScript exception during Runtime.evaluate"
-                    )
-                    raise RuntimeError(str(desc))
-                if isinstance(res.get("result"), dict) and "value" in res["result"]:
-                    return res["result"]["value"]
-            return res
+            return _unwrap_cdp_eval_result(res)
         finally:
             try:
                 cdp.detach()

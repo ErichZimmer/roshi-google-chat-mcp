@@ -1,4 +1,4 @@
-"""Unit tests for v0.3.3 live Google Chat web breakthroughs:
+"""Unit tests for v0.3.4 live Google Chat web breakthroughs:
 1. Native inline voice message sending (chunked b64, ffmpeg cap protection, 1ms gUM prime,
    microphone_permission_required structured errors, dry_run safety, Roshi Speech auto-TTS).
 2. Wiz compose-box ClipboardEvent('paste') send, space_id URL guard, Send button click & clear verification.
@@ -284,6 +284,31 @@ def test_send_native_voice_on_page_happy_path_chunked(tmp_path: Path) -> None:
         "send_clicked",
         "restored",
     ]
+
+
+def test_eval_with_user_gesture_unwraps_twin_bridge_double_result() -> None:
+    """TWiN's Bridge wraps CDP Runtime.evaluate in `{'result': {'result': {'type': 'object', 'value': ...}}}`."""
+    class _FakeBridgePage:
+        tab_id = 55
+        _debugger_attached = False
+
+        def __init__(self, payload: Any) -> None:
+            self.client = mock.MagicMock()
+            self.client.dispatch.return_value = payload
+
+    # Double-wrapped happy path (exact live TWiN's Bridge response shape)
+    p_ok = _FakeBridgePage(
+        {"result": {"result": {"type": "object", "value": {"ok": True, "ctxState": "running", "duration": 10.0}}}}
+    )
+    out = voice_web.eval_with_user_gesture(p_ok, "(() => ({ok: true}))()")
+    assert out == {"ok": True, "ctxState": "running", "duration": 10.0}
+
+    # Double-wrapped CDP exceptionDetails raises clean RuntimeError
+    p_err = _FakeBridgePage(
+        {"result": {"exceptionDetails": {"text": "Uncaught", "exception": {"description": "TypeError: boom"}}}}
+    )
+    with pytest.raises(RuntimeError, match="TypeError: boom"):
+        voice_web.eval_with_user_gesture(p_err, "(() => { throw new TypeError('boom'); })()")
 
 
 # ----------------------------------------------------------------------
