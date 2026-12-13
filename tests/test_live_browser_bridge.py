@@ -81,7 +81,9 @@ def test_persistent_bridge_prefers_twin_bridge_when_ping_ok(tmp_path: Path) -> N
     bridge.close()
 
 
-def test_persistent_bridge_falls_back_to_live_cdp_when_twin_ping_times_out(tmp_path: Path) -> None:
+def test_persistent_bridge_falls_back_to_live_cdp_when_twin_ping_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     bridge = PersistentCDPBridge(state_dir=tmp_path)
     fake_page = mock.MagicMock()
     fake_page.is_closed.return_value = False
@@ -103,12 +105,26 @@ def test_persistent_bridge_falls_back_to_live_cdp_when_twin_ping_times_out(tmp_p
         mock.patch("gchat_mcp.browser_bridge.set_agent_control_indicator"),
         mock.patch("gchat_mcp.browser_bridge.clear_agent_control_indicator"),
     ):
+        # By default, when TWiN's Bridge is installed/connected, NEVER silently fall back to CDP prompt
+        monkeypatch.delenv("ROSHI_ALLOW_CDP_FALLBACK", raising=False)
+        with pytest.raises(twin_bridge_client.TwinBridgeInstalledButUnavailableError):
+            bridge.run_on_live_tab(
+                "chrome",
+                lambda _ctx, _pg, transport: {"transport": transport},
+                target_url="https://chat.google.com/u/0/",
+                profile_directory="Default",
+                account_hint="jane@example.com",
+            )
+        fake_pw.chromium.connect_over_cdp.assert_not_called()
+
+        # When ROSHI_ALLOW_CDP_FALLBACK=1 is explicitly enabled, fall back cleanly to live CDP
+        monkeypatch.setenv("ROSHI_ALLOW_CDP_FALLBACK", "1")
         res = bridge.run_on_live_tab(
             "chrome",
             lambda _ctx, _pg, transport: {"transport": transport},
             target_url="https://chat.google.com/u/0/",
             profile_directory="Default",
-            account_hint="flashevangelist@gmail.com",
+            account_hint="jane@example.com",
         )
         assert res == {"transport": "live_browser_cdp"}
         fake_pw.chromium.connect_over_cdp.assert_called_once()

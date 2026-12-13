@@ -2297,6 +2297,7 @@ def browser_login_web_session(
         try:
             from .twin_bridge_client import (
                 TwinBridgeClient,
+                TwinBridgeInstalledButUnavailableError,
                 TwinBridgeUnavailableError,
                 build_httpx_cookies,
                 ensure_twin_bridge_session,
@@ -2308,7 +2309,8 @@ def browser_login_web_session(
                 profile_directory=target_chrome_prof,
                 account_hint=acct_hint or None,
                 mcp_id="roshi-google-chat-mcp",
-                wake_if_closed=not headless or existing_auth_source in ("twin_bridge", "live_browser_cdp"),
+                wake_if_closed=True,
+                raise_if_installed=True,
             )
             if tb_sess is not None:
                 tb_client = TwinBridgeClient(
@@ -2392,6 +2394,8 @@ def browser_login_web_session(
                             tb_page.clear_indicator()
                             if opened_new:
                                 tb_page.close()
+        except TwinBridgeInstalledButUnavailableError:
+            raise
         except TwinBridgeUnavailableError:
             captured_cookies = []
         except Exception:

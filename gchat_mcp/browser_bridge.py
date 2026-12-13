@@ -309,6 +309,7 @@ class PersistentCDPBridge:
         try:
             from .twin_bridge_client import (
                 TwinBridgeClient,
+                TwinBridgeInstalledButUnavailableError,
                 ensure_twin_bridge_session,
             )
         except Exception:
@@ -321,6 +322,7 @@ class PersistentCDPBridge:
             account_hint=account_hint,
             mcp_id="roshi-google-chat-mcp",
             wake_if_closed=True,
+            raise_if_installed=True,
         )
         if sess is None:
             return False, None
@@ -332,8 +334,15 @@ class PersistentCDPBridge:
             profile_directory=str(sess.get("profile_directory") or profile_directory or ""),
             account_hint=account_hint or "",
         )
-        if not tb_client.ping(timeout=2.0):
-            return False, None
+        if not tb_client.ping(timeout=3.0):
+            from .twin_bridge_client import _cdp_fallback_forced_by_env
+
+            if _cdp_fallback_forced_by_env():
+                return False, None
+            raise TwinBridgeInstalledButUnavailableError(
+                "TWiN's Bridge session connected in Server Manager but did not answer ping within 3s; "
+                "not falling back to Chrome remote debugging."
+            )
 
         try:
             if (
@@ -359,6 +368,10 @@ class PersistentCDPBridge:
                 self._connected_at = time.time()
             self._last_used_at = time.time()
             self._reuse_count += 1
+        except TwinBridgeInstalledButUnavailableError:
+            self._tb_page = None
+            self._tb_ctx = None
+            raise
         except Exception:
             self._tb_page = None
             self._tb_ctx = None
