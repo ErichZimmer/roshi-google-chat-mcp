@@ -172,6 +172,12 @@ def test_open_dashboard_window_prefers_installed_then_chromeless_and_delegates_e
         # 2. Installed shortcut present -> prefers launching installed PWA / desktop app directly!
         fake_lnk = fake_home / "Desktop" / "Roshi's Google Chat.lnk"
         fake_lnk.write_bytes(b"lnk")
+        if desktop_app.sys.platform == "darwin":
+            (fake_home / "Applications" / "Roshi Apps" / "Roshi Chat.app").mkdir(parents=True, exist_ok=True)
+        elif desktop_app.sys.platform != "win32":
+            linux_apps = fake_home / ".local" / "share" / "applications"
+            linux_apps.mkdir(parents=True, exist_ok=True)
+            (linux_apps / "roshi-chat.desktop").write_text("[Desktop Entry]\nName=Roshi's Google Chat\n", encoding="utf-8")
         with (
             mock.patch.object(
                 desktop_app,
