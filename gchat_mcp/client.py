@@ -47,6 +47,8 @@ from .voice_web import (
     CLICK_SEND_BUTTON_JS,
     build_clipboard_paste_js,
     capture_and_download_voice_on_page,
+    dispatch_trusted_web_send,
+    poll_compose_cleared,
     prepare_voice_audio_payload,
     send_native_voice_on_page,
     synthesize_speech_for_voice_message,
@@ -2166,7 +2168,7 @@ class GoogleChatClient:
             if handled:
                 return dict(proxied or {})
 
-        def _op(context: Any, page: Any, transport: str) -> tuple[str, str, str, bool]:
+        def _op(context: Any, page: Any, transport: str) -> tuple[str, str, str, bool, int]:
             from_live = transport in ("twin_bridge", "live_browser_cdp")
             self._ensure_chat_loaded(context, page, profile, from_live_browser=from_live)
             resolved_id, web_gid, sp_type, resolved_name = self._resolve_live_space_target(
@@ -2194,8 +2196,29 @@ class GoogleChatClient:
             box = page.locator('div[role="textbox"][contenteditable="true"]').last
             box.wait_for(state="visible", timeout=20_000)
 
+            def _wait_and_click_send_button() -> tuple[bool, tuple[int, int] | None]:
+                coords: tuple[int, int] | None = None
+                for _ in range(5):
+                    page.wait_for_timeout(300)
+                    try:
+                        btn_res = page.evaluate(CLICK_SEND_BUTTON_JS)
+                    except Exception:
+                        btn_res = None
+                    if isinstance(btn_res, dict):
+                        bx = int(btn_res.get("x") or 0)
+                        by = int(btn_res.get("y") or 0)
+                        if bx > 0 and by > 0:
+                            coords = (bx, by)
+                        if btn_res.get("clicked"):
+                            return True, coords
+                return False, coords
+
             send_method = "clipboard_paste"
             sent_via_paste = False
+            compose_cleared = False
+            remaining_len = -1
+            btn_coords: tuple[int, int] | None = None
+
             try:
                 pasted = page.evaluate(
                     build_clipboard_paste_js(),
@@ -2206,21 +2229,37 @@ class GoogleChatClient:
                         f"Refusing to send: active tab URL {pasted.get('url')!r} does not match target space {resolved_id!r}."
                     )
                 if isinstance(pasted, dict) and pasted.get("ok") and int(pasted.get("len") or 0) > 0:
-                    page.wait_for_timeout(700)
-                    btn_res = page.evaluate(CLICK_SEND_BUTTON_JS)
-                    if isinstance(btn_res, dict) and btn_res.get("clicked"):
-                        sent_via_paste = True
-                    else:
+                    clicked, btn_coords = _wait_and_click_send_button()
+                    if not clicked:
                         page.keyboard.press("Enter")
-                        sent_via_paste = True
+                    sent_via_paste = True
+                    compose_cleared, remaining_len = poll_compose_cleared(page, attempts=5, interval_ms=500)
             except RuntimeError:
                 raise
             except Exception:
                 sent_via_paste = False
 
-            if not sent_via_paste:
+            # Stage 1 retry: if paste populated compose but Wiz ignored synthetic click/Enter,
+            # use trusted CDP userGesture click / CDP mouse click / trusted CDP Enter.
+            if sent_via_paste and not compose_cleared:
+                try:
+                    trusted = dispatch_trusted_web_send(page, btn_coords=btn_coords)
+                    if trusted.get("cleared"):
+                        compose_cleared, remaining_len = True, 0
+                    else:
+                        compose_cleared, remaining_len = poll_compose_cleared(page, attempts=4, interval_ms=500)
+                    if compose_cleared:
+                        send_method = "clipboard_paste+trusted_cdp"
+                except Exception:
+                    pass
+
+            # Stage 2 fallback: replace compose text via fill/insertText and retry send.
+            if not compose_cleared:
                 send_method = "fallback_fill"
-                box.click()
+                try:
+                    box.click()
+                except Exception:
+                    pass
                 filled_ok = False
                 try:
                     box.fill(text)
@@ -2243,36 +2282,37 @@ class GoogleChatClient:
                         }""",
                         text,
                     )
-                page.wait_for_timeout(400)
-                btn_res = None
-                try:
-                    btn_res = page.evaluate(CLICK_SEND_BUTTON_JS)
-                except Exception:
-                    btn_res = None
-                if not (isinstance(btn_res, dict) and btn_res.get("clicked")):
+                clicked, btn_coords = _wait_and_click_send_button()
+                if not clicked:
                     page.keyboard.press("Enter")
-
-            # Verify compose box cleared (poll briefly up to 2.5s)
-            compose_cleared = True
-            for _ in range(5):
-                page.wait_for_timeout(500)
-                try:
-                    chk = page.evaluate(CHECK_COMPOSE_CLEARED_JS)
-                    if isinstance(chk, dict) and "cleared" in chk:
-                        compose_cleared = bool(chk["cleared"])
+                compose_cleared, remaining_len = poll_compose_cleared(page, attempts=5, interval_ms=500)
+                if not compose_cleared:
+                    try:
+                        trusted = dispatch_trusted_web_send(page, btn_coords=btn_coords)
+                        if trusted.get("cleared"):
+                            compose_cleared, remaining_len = True, 0
+                        else:
+                            compose_cleared, remaining_len = poll_compose_cleared(page, attempts=4, interval_ms=500)
                         if compose_cleared:
-                            break
-                except Exception:
-                    break
+                            send_method = "fallback_fill+trusted_cdp"
+                    except Exception:
+                        pass
 
             self._persist_context_cookies(context, profile)
-            return resolved_id, resolved_name, send_method, compose_cleared
+            return resolved_id, resolved_name, send_method, compose_cleared, remaining_len
 
-        resolved_id, space_name, send_method, compose_cleared = self._run_web_page(
+        resolved_id, space_name, send_method, compose_cleared, remaining_len = self._run_web_page(
             profile,
             _op,
             status_text=f"Sending to {space_id}…",
         )
+
+        if not compose_cleared:
+            raise RuntimeError(
+                f"Google Chat web send did not confirm delivery for {resolved_id} "
+                f"(compose box still contains {remaining_len} chars after retries via {send_method}). "
+                f"The message was NOT marked sent and may still be sitting as an unsent draft in the compose box."
+            )
 
         ts_ms = int(time.time() * 1000)
         sent_msg = {

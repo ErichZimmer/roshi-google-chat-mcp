@@ -480,6 +480,197 @@ def test_web_send_message_refuses_wrong_space_url_guard(tmp_path: Path) -> None:
     fake_page.keyboard.press.assert_not_called()
 
 
+def test_build_clipboard_paste_js_clears_existing_draft_and_check_compose_strict() -> None:
+    paste_js = voice_web.build_clipboard_paste_js()
+    assert "selectNodeContents" in paste_js
+    assert "execCommand('delete'" in paste_js
+    assert "ClipboardEvent('paste'" in paste_js
+
+    # Missing compose box must NEVER falsely report cleared: true
+    assert "if (!box) return {found: false, cleared: false, len: -1};" in voice_web.CHECK_COMPOSE_CLEARED_JS
+
+    class _ErrPage:
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+        def evaluate(self, _script: str, _arg: Any = None) -> Any:
+            raise RuntimeError("transient eval failure")
+
+    cleared, rem = voice_web.poll_compose_cleared(_ErrPage(), attempts=2, interval_ms=1)
+    assert cleared is False
+    assert rem == -1
+
+    class _MissingBoxPage:
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+        def evaluate(self, _script: str, _arg: Any = None) -> Any:
+            return {"found": False, "cleared": True, "len": 0}
+
+    cleared2, _ = voice_web.poll_compose_cleared(_MissingBoxPage(), attempts=2, interval_ms=1)
+    assert cleared2 is False
+
+
+def test_web_send_message_fails_loudly_when_compose_never_clears(tmp_path: Path) -> None:
+    """If compose box still holds text after all retries, never fake sent_via_web or write to vault."""
+    store, pol, chat_vault = _make_env(tmp_path)
+    prof = store.upsert_account(
+        auth.AccountProfile(
+            alias="user_web",
+            mode="web",
+            email="user@example.com",
+            extra={"auth_source": "twin_bridge", "browser": "chrome"},
+        ),
+        make_default=True,
+    )
+    chat_vault.upsert_space(
+        "user_web",
+        {
+            "space_id": "spaces/STUCK_DRAFT_1",
+            "display_name": "Stuck Draft DM",
+            "space_type": "DIRECT_MESSAGE",
+            "web_group_id": "dm/STUCK_DRAFT_1",
+        },
+        account_email="user@example.com",
+    )
+
+    class _StuckPage:
+        url = "https://chat.google.com/u/0/app/chat/STUCK_DRAFT_1"
+        tab_id = 42
+        _debugger_attached = False
+
+        def __init__(self) -> None:
+            self.client = mock.MagicMock()
+            self.client.dispatch.return_value = {"result": {"result": {"value": {"found": True, "clicked": True, "wasDisabled": False, "x": 800, "y": 600}}}}
+            self.keyboard = mock.MagicMock()
+
+        def locator(self, _sel: str) -> Any:
+            m = mock.MagicMock()
+            m.first.count.return_value = 0
+            return m
+
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+        def evaluate(self, script: str, arg: Any = None) -> Any:
+            if "location.href" in script and "ClipboardEvent" not in script:
+                return self.url
+            if "ClipboardEvent" in script:
+                return {"ok": True, "len": 42, "prevLen": 0, "url": self.url}
+            if "Send message" in script:
+                return {"found": True, "clicked": True, "wasDisabled": False, "x": 800, "y": 600}
+            if "cleared" in script:
+                return {"found": True, "cleared": False, "len": 42}
+            return None
+
+    fake_page = _StuckPage()
+    fake_ctx = mock.MagicMock()
+    fake_ctx.cookies.return_value = [{"name": "SAPISID", "value": "tok", "domain": ".google.com", "path": "/"}]
+    mock_bridge = mock.MagicMock()
+    mock_bridge.run_on_live_tab.side_effect = lambda _b, cb, **_kw: cb(fake_ctx, fake_page, "twin_bridge")
+
+    client = GoogleChatClient(
+        store=store,
+        policy=pol,
+        vault=chat_vault,
+        cdp_bridge=mock_bridge,
+        allow_daemon_proxy=False,
+    )
+
+    with pytest.raises(RuntimeError, match="did not confirm delivery.*42 chars"):
+        client._web_send_message_once(prof, "spaces/STUCK_DRAFT_1", "Hello stuck draft")
+
+    # Vault must NOT contain a fabricated sent message!
+    stored = chat_vault.get_messages("spaces/STUCK_DRAFT_1", account="user_web", limit=10)
+    assert stored["messages"] == []
+
+
+def test_web_send_message_recovers_via_trusted_cdp_retry(tmp_path: Path) -> None:
+    """When initial synthetic click leaves draft unsent, trusted CDP retry clears it and confirms delivery."""
+    store, pol, chat_vault = _make_env(tmp_path)
+    prof = store.upsert_account(
+        auth.AccountProfile(
+            alias="user_web",
+            mode="web",
+            email="user@example.com",
+            extra={"auth_source": "twin_bridge", "browser": "chrome"},
+        ),
+        make_default=True,
+    )
+    chat_vault.upsert_space(
+        "user_web",
+        {
+            "space_id": "spaces/RETRY_OK_1",
+            "display_name": "Retry OK DM",
+            "space_type": "DIRECT_MESSAGE",
+            "web_group_id": "dm/RETRY_OK_1",
+        },
+        account_email="user@example.com",
+    )
+
+    state = {"trusted_triggered": False}
+
+    class _RecoveringPage:
+        url = "https://chat.google.com/u/0/app/chat/RETRY_OK_1"
+        tab_id = 43
+        _debugger_attached = False
+
+        def __init__(self) -> None:
+            self.keyboard = mock.MagicMock()
+            self.client = mock.MagicMock()
+
+            def _dispatch(action: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+                if action == "cdp.command" and params.get("method") == "Runtime.evaluate":
+                    state["trusted_triggered"] = True
+                    return {"result": {"result": {"value": {"found": True, "clicked": True, "wasDisabled": False, "x": 800, "y": 600}}}}
+                return {"result": {}}
+
+            self.client.dispatch.side_effect = _dispatch
+
+        def locator(self, _sel: str) -> Any:
+            m = mock.MagicMock()
+            m.first.count.return_value = 0
+            return m
+
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+        def evaluate(self, script: str, arg: Any = None) -> Any:
+            if "location.href" in script and "ClipboardEvent" not in script:
+                return self.url
+            if "ClipboardEvent" in script:
+                return {"ok": True, "len": 15, "prevLen": 0, "url": self.url}
+            if "Send message" in script:
+                return {"found": True, "clicked": True, "wasDisabled": False, "x": 800, "y": 600}
+            if "cleared" in script:
+                if state["trusted_triggered"]:
+                    return {"found": True, "cleared": True, "len": 0}
+                return {"found": True, "cleared": False, "len": 15}
+            return None
+
+    fake_page = _RecoveringPage()
+    fake_ctx = mock.MagicMock()
+    fake_ctx.cookies.return_value = [{"name": "SAPISID", "value": "tok", "domain": ".google.com", "path": "/"}]
+    mock_bridge = mock.MagicMock()
+    mock_bridge.run_on_live_tab.side_effect = lambda _b, cb, **_kw: cb(fake_ctx, fake_page, "twin_bridge")
+
+    client = GoogleChatClient(
+        store=store,
+        policy=pol,
+        vault=chat_vault,
+        cdp_bridge=mock_bridge,
+        allow_daemon_proxy=False,
+    )
+
+    res = client._web_send_message_once(prof, "spaces/RETRY_OK_1", "Hello after retry")
+    assert res["status"] == "sent_via_web"
+    assert res["compose_cleared"] is True
+    assert res["send_method"] == "clipboard_paste+trusted_cdp"
+    stored = chat_vault.get_messages("spaces/RETRY_OK_1", account="user_web", limit=10)
+    assert len(stored["messages"]) == 1
+    assert stored["messages"][0]["text"] == "Hello after retry"
+
+
 # ----------------------------------------------------------------------
 # 5. Untranscribed Incoming Voice Message Capture & Cookie Download
 # ----------------------------------------------------------------------

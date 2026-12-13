@@ -436,7 +436,7 @@ VOICE_RESTORE_JS = """() => {
 
 
 def build_clipboard_paste_js() -> str:
-    """Return a Playwright/Bridge arrow function that pastes text via native ClipboardEvent('paste')."""
+    """Return a Playwright/Bridge arrow function that replaces any draft and pastes via native ClipboardEvent('paste')."""
     return """(payload) => {
   const expectedSlug = payload && payload.slug ? String(payload.slug) : '';
   const msg = payload && payload.text ? String(payload.text) : '';
@@ -451,6 +451,20 @@ def build_clipboard_paste_js() -> str:
     : document.querySelector('[role="textbox"][contenteditable="true"]');
   if (!box) return {ok: false, reason: 'no_box', url: href};
   box.focus();
+  const prevLen = (box.innerText || box.textContent || '').trim().length;
+  if (prevLen > 0) {
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(box);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      document.execCommand('selectAll', false, null);
+      document.execCommand('delete', false, null);
+    } catch (e) {}
+  }
   try {
     const dt = new DataTransfer();
     dt.setData('text/plain', msg);
@@ -466,6 +480,7 @@ def build_clipboard_paste_js() -> str:
   return {
     ok: true,
     len: (box.innerText || box.textContent || '').trim().length,
+    prevLen,
     url: href
   };
 }"""
@@ -477,10 +492,16 @@ CLICK_SEND_BUTTON_JS = """() => {
     x.getBoundingClientRect && x.getBoundingClientRect().width > 0
   );
   const b = btns.length ? btns[btns.length - 1] : null;
-  if (!b) return {found: false, clicked: false, wasDisabled: true};
+  if (!b) return {found: false, clicked: false, wasDisabled: true, x: 0, y: 0};
+  const rect = b.getBoundingClientRect();
+  const cx = Math.round(rect.left + rect.width / 2);
+  const cy = Math.round(rect.top + rect.height / 2);
   const wasDis = Boolean(b.disabled || b.getAttribute('aria-disabled') === 'true');
-  if (!wasDis) b.click();
-  return {found: true, clicked: !wasDis, wasDisabled: wasDis};
+  if (!wasDis) {
+    try { b.scrollIntoView({block: 'nearest'}); } catch (e) {}
+    b.click();
+  }
+  return {found: true, clicked: !wasDis, wasDisabled: wasDis, x: cx, y: cy};
 }"""
 
 
@@ -490,10 +511,150 @@ CHECK_COMPOSE_CLEARED_JS = """() => {
   const box = boxes.length
     ? boxes[boxes.length - 1]
     : document.querySelector('[role="textbox"][contenteditable="true"]');
-  if (!box) return {found: false, cleared: true, len: 0};
+  if (!box) return {found: false, cleared: false, len: -1};
   const len = (box.innerText || box.textContent || '').trim().length;
   return {found: true, cleared: len === 0, len};
 }"""
+
+
+def poll_compose_cleared(
+    page: Any,
+    *,
+    attempts: int = 5,
+    interval_ms: int = 500,
+) -> tuple[bool, int]:
+    """Poll CHECK_COMPOSE_CLEARED_JS strictly; never assumes cleared=True on error or missing box."""
+    cleared = False
+    remaining_len = -1
+    for _ in range(max(1, int(attempts))):
+        page.wait_for_timeout(interval_ms)
+        try:
+            chk = page.evaluate(CHECK_COMPOSE_CLEARED_JS)
+        except Exception:
+            continue
+        if isinstance(chk, dict) and "cleared" in chk:
+            if "len" in chk and chk["len"] is not None:
+                try:
+                    remaining_len = int(chk["len"])
+                except Exception:
+                    pass
+            found_ok = chk.get("found", True) is not False
+            cleared = bool(chk["cleared"]) and found_ok
+            if cleared:
+                return True, 0
+    return False, remaining_len
+
+
+def dispatch_trusted_web_send(page: Any, *, btn_coords: tuple[int, int] | None = None) -> dict[str, Any]:
+    """Attempt trusted CDP userGesture Send click / mouse click / Enter key on a Google Chat compose tab."""
+    outcome: dict[str, Any] = {"gesture_clicked": False, "cdp_mouse_clicked": False, "cdp_enter_sent": False}
+    has_cdp = hasattr(page, "client") and hasattr(page, "tab_id")
+
+    # 1. Try clicking the Send button inside a CDP userGesture=True evaluation
+    btn_res: Any = None
+    if has_cdp:
+        try:
+            btn_res = eval_with_user_gesture(page, f"({CLICK_SEND_BUTTON_JS})()", timeout=8.0)
+            if isinstance(btn_res, dict) and btn_res.get("clicked"):
+                outcome["gesture_clicked"] = True
+                if btn_coords is None and int(btn_res.get("x") or 0) > 0 and int(btn_res.get("y") or 0) > 0:
+                    btn_coords = (int(btn_res["x"]), int(btn_res["y"]))
+        except Exception:
+            btn_res = None
+
+    # Quick check if gesture click already cleared compose
+    try:
+        page.wait_for_timeout(450)
+        chk = page.evaluate(CHECK_COMPOSE_CLEARED_JS)
+        if isinstance(chk, dict) and chk.get("cleared") is True and chk.get("found", True) is not False:
+            outcome["cleared"] = True
+            return outcome
+    except Exception:
+        pass
+
+    # 2. If still not cleared and we have Send button coordinates + CDP, dispatch a real trusted mouse click
+    if has_cdp and btn_coords and btn_coords[0] > 0 and btn_coords[1] > 0:
+        cx, cy = btn_coords
+        try:
+            page.client.dispatch(
+                "cdp.command",
+                {
+                    "tabId": page.tab_id,
+                    "method": "Input.dispatchMouseEvent",
+                    "params": {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+                },
+                timeout=8.0,
+            )
+            page.client.dispatch(
+                "cdp.command",
+                {
+                    "tabId": page.tab_id,
+                    "method": "Input.dispatchMouseEvent",
+                    "params": {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+                },
+                timeout=8.0,
+            )
+            outcome["cdp_mouse_clicked"] = True
+        except Exception:
+            pass
+
+        try:
+            page.wait_for_timeout(450)
+            chk = page.evaluate(CHECK_COMPOSE_CLEARED_JS)
+            if isinstance(chk, dict) and chk.get("cleared") is True and chk.get("found", True) is not False:
+                outcome["cleared"] = True
+                return outcome
+        except Exception:
+            pass
+
+    # 3. Focus the compose textbox and dispatch a real trusted CDP Enter key
+    if has_cdp:
+        try:
+            page.evaluate(
+                """() => {
+                  const boxes = Array.from(document.querySelectorAll('[role="textbox"][contenteditable="true"]'))
+                    .filter(el => el.getBoundingClientRect && el.getBoundingClientRect().width > 0);
+                  const box = boxes.length ? boxes[boxes.length - 1] : document.querySelector('[role="textbox"][contenteditable="true"]');
+                  if (box) box.focus();
+                }"""
+            )
+            page.client.dispatch(
+                "cdp.command",
+                {
+                    "tabId": page.tab_id,
+                    "method": "Input.dispatchKeyEvent",
+                    "params": {
+                        "type": "keyDown",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "text": "\r",
+                        "windowsVirtualKeyCode": 13,
+                        "nativeVirtualKeyCode": 13,
+                    },
+                },
+                timeout=8.0,
+            )
+            page.client.dispatch(
+                "cdp.command",
+                {
+                    "tabId": page.tab_id,
+                    "method": "Input.dispatchKeyEvent",
+                    "params": {
+                        "type": "keyUp",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "windowsVirtualKeyCode": 13,
+                        "nativeVirtualKeyCode": 13,
+                    },
+                },
+                timeout=8.0,
+            )
+            outcome["cdp_enter_sent"] = True
+        except Exception:
+            pass
+
+    outcome["cleared"] = False
+    return outcome
 
 
 def microphone_permission_error_payload(
