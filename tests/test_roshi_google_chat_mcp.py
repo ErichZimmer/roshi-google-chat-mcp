@@ -898,8 +898,14 @@ class TestRoshiGoogleChatMCP(unittest.TestCase):
                 return _FakeResp()
 
         with _mock.patch(
+            "gchat_mcp.auth.detect_installed_browsers",
+            return_value=[{"id": "chrome", "name": "Google Chrome", "is_chromium": True, "supports_web_session": True, "playwright_channel": "chrome", "executable_path": None}],
+        ), _mock.patch(
             "gchat_mcp.twin_bridge_client.ensure_twin_bridge_session",
             return_value={"session_id": "s1", "browser": "chrome", "profile_directory": "Profile 2", "profile_email": "jane@example.com"},
+        ), _mock.patch(
+            "gchat_mcp.twin_bridge_client.TwinBridgeClient.ping",
+            return_value=True,
         ), _mock.patch(
             "gchat_mcp.twin_bridge_client.TwinBridgeClient.get_cookies",
             return_value=fake_cookies,
