@@ -18,29 +18,30 @@
         <a href="capabilities.html">Capabilities</a>
         <a href="workflows.html">Sangha Automation</a>
         <a href="privacy.html">Privacy &amp; Vault</a>
-        <a href="tools.html">32 Tools</a>
+        <a href="tools.html">35 Tools</a>
         <a href="cli.html" aria-current="page">CLI &amp; Setup</a>
+        <a href="https://github.com/RIAEvangelist/roshi-google-chat-mcp" target="_blank" rel="noreferrer">GitHub &nearr;</a>
       </nav>
     </div>
   </header>
 
   <main>
-    <span class="eyebrow">Setup &amp; Standalone CLI</span>
+    <span class="eyebrow">Setup, Hosting &amp; Standalone CLI &middot; v0.3.1</span>
     <h1>Install &amp; Connect in Minutes</h1>
-    <p class="lead">Run natively in Hermes, Antigravity, Claude Code, OpenAI Codex, goose, Cline, Cursor, or directly from your terminal with zero AI client required.</p>
+    <p class="lead">Run natively in Hermes, Antigravity, Claude Code, OpenAI Codex, goose, Cline, Cursor, or directly from your terminal. Access the live Sanctuary Explorer at <code>https://roshi.chat.local/</code>.</p>
 
     <h2>1. Choose Your Connection Mode</h2>
     <div class="grid">
       <div class="card">
-        <h3>Zero-GCP Web Session (Fastest)</h3>
+        <h3>TWiN's Bridge / Live Web Session (Fastest)</h3>
         <pre><code>.\gchat-tool.ps1 auth login --alias personal --mode web</code></pre>
-        <p>Works on personal <code>@gmail.com</code> and Workspace accounts—signs into <code>chat.google.com</code> once in an isolated Chrome/Edge profile.</p>
+        <p>Works on personal <code>@gmail.com</code> and Workspace accounts. Uses <strong>TWiN's Bridge</strong> first with zero remote-debugging prompts (20s cold-wake / SSE readiness, no silent CDP fallback when installed), or attaches cleanly to your signed-in Chrome/Edge profile via <code>https://roshi.chat.local/setup</code>.</p>
       </div>
       <div class="card">
         <h3>Workspace OAuth 2.0 (Full REST API v1)</h3>
         <pre><code>.\gchat-tool.ps1 auth setup-oauth --enable-gcloud --open-console
 .\gchat-tool.ps1 auth setup-oauth --from-downloads --connect --alias work</code></pre>
-        <p>Creates a reusable <code>oauth_client.json</code> once, syncs local Antigravity plugin <code>auth.json</code> automatically, and connects unlimited Workspace accounts with PKCE refresh.</p>
+        <p>Stores an encrypted reusable <code>oauth_client.json</code> once and connects unlimited Workspace accounts with PKCE auto-refresh — host-agnostic across Antigravity, Hermes, Claude, and Codex.</p>
       </div>
       <div class="card">
         <h3>Service Account / Chat Bot</h3>
@@ -49,23 +50,22 @@
       </div>
     </div>
 
-    <h2>2. Multi-Account Labels, Env Routing &amp; Antigravity <code>auth.json</code></h2>
+    <h2>2. Multi-Account Labels, Sanctuary Dashboard &amp; Intranet Sharing</h2>
     <div class="code-box">
       <button class="copy-btn" data-copy-target="#cli-accounts">Copy</button>
-      <pre><code id="cli-accounts"># Manage account labels, default selection &amp; Antigravity OAuth sync (Hermes / CLI / CI parity)
+      <pre><code id="cli-accounts"># Manage account labels &amp; default selection (Hermes / CLI / CI parity)
 roshi-gchat-cli accounts list
 roshi-gchat-cli accounts label work primary
 roshi-gchat-cli accounts default primary
 roshi-gchat-cli accounts unlabel work primary
 roshi-gchat-cli accounts remove old_account
-roshi-gchat-cli accounts sync-antigravity-oauth
 
 # Per-command account override via ROSHI_ACCOUNT or AGY_ACCOUNT (alias, email, or label)
 ROSHI_ACCOUNT=primary roshi-gchat-cli digest --since 24h
 AGY_ACCOUNT=work roshi-gchat-cli spaces --source live
 
-# Zero-config Bearer token / default webhook fallback (env or ~/.env; matches repo auth.json)
-GCHAT_ACCESS_TOKEN=... roshi-gchat-cli spaces --account env --source live</code></pre>
+# Sanctuary Dashboard (https://roshi.chat.local/) &amp; opt-in Intranet (LAN) QR/mDNS hosting
+# MCP tools: open_dashboard(), open_account_setup(), manage_hosting(action="enable_intranet")</code></pre>
     </div>
 
     <h2>3. Common CLI Commands</h2>
@@ -88,7 +88,7 @@ GCHAT_ACCESS_TOKEN=... roshi-gchat-cli spaces --account env --source live</code>
   </main>
 
   <footer>
-    MIT License &middot; <a href="https://github.com/RIAEvangelist/roshi-google-chat-mcp">GitHub</a> &middot; Part of the Roshi Local-First MCP Suite
+    v0.3.1 &middot; MIT License &middot; <a href="https://github.com/RIAEvangelist/roshi-google-chat-mcp" target="_blank" rel="noreferrer">GitHub</a> &middot; <a href="https://pypi.org/project/roshi-google-chat-mcp/" target="_blank" rel="noreferrer">PyPI</a> &middot; <a href="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-google-chat-mcp" target="_blank" rel="noreferrer">Glama</a> &middot; Part of the Roshi Local-First MCP Suite
   </footer>
   <script src="app.js"></script>
 </body>

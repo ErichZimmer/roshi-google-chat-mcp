@@ -18,28 +18,34 @@
         <a href="capabilities.html" aria-current="page">Capabilities</a>
         <a href="workflows.html">Sangha Automation</a>
         <a href="privacy.html">Privacy &amp; Vault</a>
-        <a href="tools.html">32 Tools</a>
+        <a href="tools.html">35 Tools</a>
         <a href="cli.html">CLI &amp; Setup</a>
+        <a href="https://github.com/RIAEvangelist/roshi-google-chat-mcp" target="_blank" rel="noreferrer">GitHub &nearr;</a>
       </nav>
     </div>
   </header>
 
   <main>
-    <span class="eyebrow">Capabilities</span>
-    <h1>Three Ways to Connect, One Unified Local Vault</h1>
+    <span class="eyebrow">Capabilities &middot; v0.3.1</span>
+    <h1>Universal Google Chat Access, Live Explorer &amp; Unified Vault</h1>
     <p class="lead">
       Whether you run Google Workspace with full REST API v1 permissions or a personal <code>@gmail.com</code> account
-      without a Google Cloud project, every space flows into the exact same searchable SHA-256 FTS5 archive.
+      without a Google Cloud project, every space flows into the exact same searchable SHA-256 FTS5 archive and live
+      Sanctuary Explorer at <code>https://roshi.chat.local/</code>.
     </p>
 
     <div class="grid">
+      <div class="card">
+        <h3>TWiN's Bridge Priority &amp; Live Web Mode</h3>
+        <p>Routes zero-GCP web operations through <strong>TWiN's Bridge</strong> first with zero remote-debugging prompts, a hardened <strong>20s cold-wake / SSE readiness wait</strong>, and strict no-CDP fallback when Bridge is installed. Without Bridge, attaches cleanly to your signed-in Chrome/Edge profile via persistent CDP with multi-profile discovery, sidebar DOM fallback, structured errors, and an <em>Under Agent Control</em> tab indicator.</p>
+      </div>
       <div class="card">
         <h3>Official REST API v1 (OAuth &amp; Bot)</h3>
         <p>Full PKCE OAuth 2.0 loopback login with auto-refresh plus RS256 Service Account / delegated Workspace support for spaces, DMs, threads, members, reactions, binary media upload/download, Cards v2, and read state.</p>
       </div>
       <div class="card">
-        <h3>Zero-GCP Web Session Mode</h3>
-        <p>Launches an isolated Chrome or Edge profile at <code>~/.roshi-google-chat-mcp/accounts/&lt;alias&gt;/browser_profile</code> on <code>chat.google.com/u/{authuser}/</code> — works for personal Gmail and Workspace with zero API console setup.</p>
+        <h3>Sanctuary Explorer &amp; Native Desktop App</h3>
+        <p>Browse spaces, run FTS5 searches, inspect threads, compose messages, and manage multi-account profiles at <code>https://roshi.chat.local/</code> — launchable as an installed local PWA / desktop app window via <code>open_dashboard</code> with branded OS process identity and custom Roshi icon.</p>
       </div>
       <div class="card">
         <h3>Named Incoming Webhooks</h3>
@@ -50,12 +56,8 @@
         <p>Query millions of characters locally with inclusive <code>since</code>/<code>until</code> dates, regex, sender/thread/media/<code>mentions_me</code> filters, pagination, and <code>±N</code> surrounding messages.</p>
       </div>
       <div class="card">
-        <h3>Crash-Safe Resumable Exports</h3>
-        <p>Atomic <code>.part</code> media writes with original timestamps, <code>messages.json</code>, threaded <code>chat.md</code>, searchable <code>index.html</code> gallery with thread filter, and one-call <code>resume_export</code>.</p>
-      </div>
-      <div class="card">
-        <h3>Google Takeout Importer</h3>
-        <p>Ingest historical Google Takeout <code>Google Chat</code> folders (<code>messages.json</code>, <code>group_info.json</code>, media) straight into the same SHA-256 vault for unified search and auditing.</p>
+        <h3>Crash-Safe Exports &amp; Takeout Import</h3>
+        <p>Atomic <code>.part</code> media writes, threaded <code>chat.md</code>, searchable <code>index.html</code> gallery, one-call <code>resume_export</code>, and full Google Takeout <code>Google Chat</code> folder ingestion into the same SHA-256 vault.</p>
       </div>
     </div>
 
@@ -77,7 +79,7 @@
   </main>
 
   <footer>
-    MIT License &middot; <a href="https://github.com/RIAEvangelist/roshi-google-chat-mcp">GitHub</a> &middot; Part of the Roshi Local-First MCP Suite
+    v0.3.1 &middot; MIT License &middot; <a href="https://github.com/RIAEvangelist/roshi-google-chat-mcp" target="_blank" rel="noreferrer">GitHub</a> &middot; <a href="https://pypi.org/project/roshi-google-chat-mcp/" target="_blank" rel="noreferrer">PyPI</a> &middot; <a href="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-google-chat-mcp" target="_blank" rel="noreferrer">Glama</a> &middot; Part of the Roshi Local-First MCP Suite
   </footer>
   <script src="app.js"></script>
 </body>

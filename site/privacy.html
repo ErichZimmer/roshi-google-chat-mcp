@@ -18,14 +18,15 @@
         <a href="capabilities.html">Capabilities</a>
         <a href="workflows.html">Sangha Automation</a>
         <a href="privacy.html" aria-current="page">Privacy &amp; Vault</a>
-        <a href="tools.html">32 Tools</a>
+        <a href="tools.html">35 Tools</a>
         <a href="cli.html">CLI &amp; Setup</a>
+        <a href="https://github.com/RIAEvangelist/roshi-google-chat-mcp" target="_blank" rel="noreferrer">GitHub &nearr;</a>
       </nav>
     </div>
   </header>
 
   <main>
-    <span class="eyebrow">Security &amp; Chain-of-Custody</span>
+    <span class="eyebrow">Security, Chain-of-Custody &amp; Intranet Controls &middot; v0.3.1</span>
     <h1>Lockable Privacy Policy &amp; Non-Destructive Vault</h1>
     <p class="lead">
       Every rule lives privately outside source repos at <code>~/.roshi-google-chat-mcp/privacy_policy.json</code>
@@ -49,6 +50,14 @@
         <h3>Non-Destructive Edit &amp; Delete Shield</h3>
         <p>Remote edits append prior versions to <code>edit_history</code> while preserving <code>original_text</code>. Remote deletions never delete vaulted records—they stamp <code>deleted_remotely_at</code>.</p>
       </div>
+      <div class="card">
+        <h3>OS-Native Encrypted Sessions</h3>
+        <p>Web cookies and tokens are encrypted at rest with OS-native DPAPI (Windows) / PBKDF2-AES, refreshed silently without re-prompting, and scoped strictly outside source repositories.</p>
+      </div>
+      <div class="card">
+        <h3>Local-Only &amp; Offline QR Intranet Access</h3>
+        <p>Defaults to strict <code>local_only</code> at <code>https://roshi.chat.local/</code>. Opt-in Intranet (LAN) mode generates <strong>100% offline QR codes</strong>, HttpOnly cookie pairing, port-free mDNS (<code>&lt;machine&gt;.roshi.chat.local</code> &amp; single-label <code>.local</code>), <code>/trust</code> LAN CA bootstrap, unknown-host 404 protection, and open-port fallback.</p>
+      </div>
     </div>
 
     <div class="callout">
@@ -63,8 +72,8 @@
         <tr><th>Asset</th><th>Private Path</th><th>Guarantee</th></tr>
       </thead>
       <tbody>
-        <tr><td>OAuth &amp; Service Account Keys</td><td><code>~/.roshi-google-chat-mcp/accounts/&lt;alias&gt;/</code></td><td>Mode <code>0600</code> on POSIX; access/refresh tokens &amp; private keys never returned by MCP tools.</td></tr>
-        <tr><td>Web Session Cookies</td><td><code>~/.roshi-google-chat-mcp/accounts/&lt;alias&gt;/browser_profile</code></td><td>Isolated profile; <code>SAPISID</code>/<code>SID</code> cookies never logged or echoed.</td></tr>
+        <tr><td>OAuth &amp; Service Account Keys</td><td><code>~/.roshi-google-chat-mcp/accounts/&lt;alias&gt;/</code></td><td>Encrypted at rest (DPAPI/PBKDF2, mode <code>0600</code> on POSIX); access/refresh tokens &amp; private keys never returned by MCP tools.</td></tr>
+        <tr><td>Web Session &amp; Profiles</td><td><code>~/.roshi-google-chat-mcp/accounts/&lt;alias&gt;/</code></td><td>TWiN's Bridge or live Chrome/Edge profile attachment; <code>SAPISID</code>/<code>SID</code> cookies encrypted and never logged or echoed.</td></tr>
         <tr><td>Incoming Webhooks</td><td><code>~/.roshi-google-chat-mcp/webhooks.json</code></td><td>Secret <code>key=</code> and <code>token=</code> query parameters are always masked in outputs.</td></tr>
         <tr><td>Local SHA-256 Vault</td><td><code>~/RoshiGoogleChat/vault.db</code></td><td>WAL SQLite + FTS5 + SHA-256 verified media files outside all code repos.</td></tr>
       </tbody>
@@ -72,7 +81,7 @@
   </main>
 
   <footer>
-    MIT License &middot; <a href="https://github.com/RIAEvangelist/roshi-google-chat-mcp">GitHub</a> &middot; Part of the Roshi Local-First MCP Suite
+    v0.3.1 &middot; MIT License &middot; <a href="https://github.com/RIAEvangelist/roshi-google-chat-mcp" target="_blank" rel="noreferrer">GitHub</a> &middot; <a href="https://pypi.org/project/roshi-google-chat-mcp/" target="_blank" rel="noreferrer">PyPI</a> &middot; <a href="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-google-chat-mcp" target="_blank" rel="noreferrer">Glama</a> &middot; Part of the Roshi Local-First MCP Suite
   </footer>
   <script src="app.js"></script>
 </body>
