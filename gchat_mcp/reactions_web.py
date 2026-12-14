@@ -689,13 +689,22 @@ _FIND_PICKER_AND_SELECT_EMOJI_JS = (
   const findEmojiButton = (root, allowNameFallback) => {
     const searchMenu = root.querySelector('[aria-label="Emoji search results"]');
     const searchRoot = (searchMenu && isVisible(searchMenu)) ? searchMenu : root;
+    const rootRect = root.getBoundingClientRect ? root.getBoundingClientRect() : null;
     const rawItems = Array.from(
       searchRoot.querySelectorAll('button[role="menuitem"], [data-emoji], button, [role="button"], [role="gridcell"], [role="option"]')
     ).filter(b => {
       if (b.getAttribute('role') === 'tab') return false;
       const aria = (b.getAttribute('aria-label') || '').trim();
       if (/^Scroll to /i.test(aria) || /^Browse emoji/i.test(aria)) return false;
-      return isVisible(b);
+      if (!isVisible(b)) return false;
+      if (b.getBoundingClientRect) {
+        const br = b.getBoundingClientRect();
+        if (br.bottom <= 2 || (window.innerHeight && br.top >= window.innerHeight - 2)) return false;
+        if (rootRect && rootRect.height > 20 && (br.bottom <= rootRect.top + 2 || br.top >= rootRect.bottom - 2)) {
+          return false;
+        }
+      }
+      return true;
     });
     const items = rawItems;
 
@@ -982,17 +991,31 @@ def _bring_tab_to_front_if_cdp(page: Any) -> bool:
 
 def _type_picker_search(page: Any, input_coords: dict[str, Any] | None, term: str) -> bool:
     """Focus and type a query into Google Chat's emoji search box via CDP Input.insertText."""
-    if not input_coords or not (hasattr(page, "client") and hasattr(page, "tab_id")):
+    if not (hasattr(page, "client") and hasattr(page, "tab_id")):
         return False
     try:
-        _dispatch_cdp_mouse_click(page, input_coords)
-        page.evaluate(
+        focus_info = page.evaluate(
             """() => {
               const box = Array.from(document.querySelectorAll('div.tPmVof')).find(d => d.getBoundingClientRect().width > 100);
               const inp = box ? box.querySelector('input[aria-label*="Search" i], input[placeholder*="Search" i]') : null;
-              if (inp) { inp.focus(); inp.value = ''; }
+              if (!inp) return { ok: false, safeClick: false };
+              inp.focus();
+              inp.value = '';
+              const r = inp.getBoundingClientRect();
+              const cx = Math.round(r.left + r.width / 2);
+              const cy = Math.round(r.top + r.height / 2);
+              const hit = document.elementFromPoint(cx, cy);
+              return {
+                ok: document.activeElement === inp,
+                safeClick: Boolean(box && hit && box.contains(hit)),
+              };
             }"""
-        )
+        ) or {}
+        if not focus_info.get("ok"):
+            if input_coords and focus_info.get("safeClick"):
+                _dispatch_cdp_mouse_click(page, input_coords)
+            else:
+                return False
         page.client.dispatch(
             "cdp.command",
             {"tabId": page.tab_id, "method": "Input.insertText", "params": {"text": term}},
@@ -1012,6 +1035,7 @@ def add_reaction_on_page(
     sender_match: str = "",
 ) -> dict[str, Any]:
     """Add an emoji reaction to a message in the active Google Chat web tab and verify it appears."""
+    _bring_tab_to_front_if_cdp(page)
     emoji_info = resolve_emoji_query(emoji)
     match_opts = _build_match_opts(message_id=message_id, text_match=text_match, sender_match=sender_match)
     open_opts = {
