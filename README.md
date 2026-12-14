@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.3.6-00897B" alt="Version 0.3.6">
+  <img src="https://img.shields.io/badge/version-0.3.7-00897B" alt="Version 0.3.7">
   <img src="https://img.shields.io/badge/python-%3E%3D3.10-12d9c4?logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/MCP-2.x%20stdio%20%2B%20HTTP-12d9c4" alt="MCP 2.x stdio + HTTP">
   <img src="https://img.shields.io/badge/Hermes%20%7C%20Antigravity%20%7C%20Claude%20%7C%20Codex%20%7C%20VS%20Code-plugin-00897B" alt="Multi-AI Plugin">
@@ -55,7 +55,7 @@
 
 - **Three Ways to Connect (Zero Friction to Enterprise)**:
   1. **`oauth` (Official Google Chat REST API v1)**: Full Workspace access—spaces, DMs, threads, members, reactions, binary media upload/download, interactive Cards v2, and read state—with automatic PKCE OAuth 2.0 refresh.
-  2. **`web` (Zero-GCP Persistent Chrome/Edge Session)**: Works on **personal `@gmail.com` AND Workspace** accounts with zero Google Cloud Console setup, using an isolated browser profile at `~/.roshi-google-chat-mcp/accounts/<alias>/browser_profile`.
+  2. **`web` (Zero-GCP Persistent Chrome/Edge Session)**: Works on **personal `@gmail.com` AND Workspace** accounts with zero Google Cloud Console setup, including full live DOM emoji reaction reading/toggling (`manage_reaction`), native inline voice messages, and an isolated/live browser profile at `~/.roshi-google-chat-mcp/accounts/<alias>/browser_profile`.
   3. **`service_account` & Incoming Webhooks**: Chat App / Workspace delegated service accounts (RS256 JWT) plus a private named registry of **Incoming Webhooks** for zero-OAuth space announcements and alerts.
 - **Unified Multi-Account Management, Labels & Antigravity `auth.json`**:
   - Tag accounts with human-friendly **labels** (`work`, `personal`, `temple`) via `manage_accounts` or `roshi-gchat-cli accounts label <acct> <label>` and resolve accounts by alias, email, or label (case-insensitive).
@@ -155,6 +155,8 @@ cd roshi-google-chat-mcp
 
 # Safeguarded sends, native voice messages, webhooks, privacy lock & watcher daemon
 .\gchat-tool.ps1 send "Engineering" "Calm waters ahead." --dry-run
+.\gchat-tool.ps1 react list --message-id "spaces/AAA/messages/m1"
+.\gchat-tool.ps1 react add "✅" --message-id "spaces/AAA/messages/m1" --dry-run
 .\gchat-tool.ps1 send-voice "Engineering" --text "Quick status update from local speech." --voice-profile default --dry-run
 .\gchat-tool.ps1 download-voice "Engineering" --index -1 --output "$HOME\GoogleChatExports\voice.mp3"
 .\gchat-tool.ps1 webhook add ops "https://chat.googleapis.com/v1/spaces/.../messages?key=...&token=..."

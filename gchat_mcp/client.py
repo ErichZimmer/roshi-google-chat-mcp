@@ -41,6 +41,14 @@ from .auth import (
 )
 from .browser_bridge import LiveBrowserUnavailableError, PersistentCDPBridge
 from .policy import PrivacyPolicy
+from .reactions_web import (
+    EXTRACT_WEB_MESSAGES_JS,
+    _normalize_chip_record,
+    add_reaction_on_page,
+    delete_reaction_on_page,
+    list_reactions_on_page,
+    resolve_emoji_query,
+)
 from .vault import ChatVault, now_iso, parse_rfc3339_to_ms
 from .voice_web import (
     CHECK_COMPOSE_CLEARED_JS,
@@ -1143,10 +1151,108 @@ class GoogleChatClient:
             self.vault.mark_deleted_remotely(profile.alias, space_id, live_message_ids=set())
         return {"dry_run": False, "status": "deleted_remotely", "message_id": message_id}
 
-    def list_reactions(self, message_id: str, *, account: str | None = None) -> dict[str, Any]:
+    def _resolve_web_reaction_target(
+        self,
+        profile: AccountProfile,
+        *,
+        space: str | None = None,
+        message_id: str = "",
+        reaction_id: str = "",
+        text_match: str | None = None,
+    ) -> dict[str, str]:
+        """Resolve space_id, message_id, text_match, and sender_match from inputs and local vault."""
+        rid = (reaction_id or "").strip()
+        msg_from_rid = ""
+        emoji_from_rid = ""
+        if "/reactions/" in rid:
+            msg_from_rid, raw_e = rid.split("/reactions/", 1)
+            emoji_from_rid = urllib.parse.unquote(raw_e).strip()
+
+        eff_mid = (message_id or msg_from_rid or "").strip()
+        explicit_space = self._resolve_space_id(profile, space) if (space and space.strip()) else ""
+
+        space_id = explicit_space
+        if not space_id and "/messages/" in eff_mid:
+            space_id = eff_mid.split("/messages/", 1)[0].strip()
+
+        vaulted: dict[str, Any] | None = None
+        if eff_mid:
+            try:
+                vaulted = self.vault.get_message(
+                    eff_mid,
+                    account=profile.alias,
+                    space_id=space_id or None,
+                )
+            except PermissionError:
+                raise
+            except Exception:
+                vaulted = None
+
+        if not space_id and vaulted:
+            space_id = str(vaulted.get("space_id") or "").strip()
+        if vaulted and not eff_mid.startswith("spaces/"):
+            eff_mid = str(vaulted.get("message_id") or eff_mid)
+
+        eff_text = (text_match or "").strip()
+        if not eff_text and vaulted:
+            eff_text = str(vaulted.get("text") or "").strip()
+        eff_sender = str(vaulted.get("sender_name") or "").strip() if vaulted else ""
+
+        return {
+            "space_id": space_id,
+            "message_id": eff_mid,
+            "text_match": eff_text,
+            "sender_match": eff_sender,
+            "emoji_from_reaction_id": emoji_from_rid,
+        }
+
+    def list_reactions(
+        self,
+        message_id: str,
+        *,
+        account: str | None = None,
+        space: str | None = None,
+        text_match: str | None = None,
+    ) -> dict[str, Any]:
         profile = self.store.get_account(account)
+        target = self._resolve_web_reaction_target(
+            profile,
+            space=space,
+            message_id=message_id,
+            text_match=text_match,
+        )
+        space_id = target["space_id"]
+        if space_id:
+            self.policy.ensure_space_allowed(space_id, account=profile.alias)
+
         if profile.mode == "web":
-            raise NotImplementedError("Listing reactions requires `oauth` or `service_account` mode.")
+            if not space_id:
+                raise ValueError(
+                    "Could not determine target space for web reaction lookup; "
+                    "pass a full `spaces/<id>/messages/<msg>` ID or `space`."
+                )
+            if not target["message_id"] and not target["text_match"]:
+                raise ValueError("Provide `message_id` or `text_match` to list reactions.")
+            res = self._web_list_reactions(
+                profile,
+                space_id,
+                message_id=target["message_id"],
+                text_match=target["text_match"],
+                sender_match=target["sender_match"],
+            )
+            eff_mid = target["message_id"] or str(res.get("dom_message_id") or "")
+            if eff_mid:
+                self.vault.update_message_reactions(profile.alias, eff_mid, res.get("reactions") or [])
+            return {
+                "account": profile.alias,
+                "mode": "web",
+                "space_id": str(res.get("space_id") or space_id),
+                "message_id": eff_mid or message_id,
+                "count": len(res.get("reactions") or []),
+                "reactions": res.get("reactions") or [],
+                "matched_by": res.get("matched_by", ""),
+            }
+
         data = self._rest_request(profile, "GET", f"{message_id}/reactions")
         items = []
         for r in data.get("reactions") or []:
@@ -1163,6 +1269,65 @@ class GoogleChatClient:
             )
         return {"message_id": message_id, "count": len(items), "reactions": items}
 
+    def list_message_reactions(
+        self,
+        space_id: str,
+        message_id: str = "",
+        text_match: str = "",
+        *,
+        account: str | None = None,
+        sender_match: str = "",
+    ) -> dict[str, Any]:
+        """List emoji reactions on a message identified by `message_id` and/or `text_match`."""
+        profile = self.store.get_account(account)
+        resolved_space = self._resolve_space_id(profile, space_id)
+        self.policy.ensure_space_allowed(resolved_space, account=profile.alias)
+        if not (message_id or "").strip() and not (text_match or "").strip():
+            raise ValueError("Provide `message_id` or `text_match` to list message reactions.")
+
+        if profile.mode == "web":
+            target = self._resolve_web_reaction_target(
+                profile,
+                space=resolved_space,
+                message_id=message_id,
+                text_match=text_match,
+            )
+            eff_sender = sender_match.strip() or target["sender_match"]
+            res = self._web_list_reactions(
+                profile,
+                target["space_id"] or resolved_space,
+                message_id=target["message_id"],
+                text_match=target["text_match"],
+                sender_match=eff_sender,
+            )
+            eff_mid = target["message_id"] or str(res.get("dom_message_id") or "")
+            if eff_mid:
+                self.vault.update_message_reactions(profile.alias, eff_mid, res.get("reactions") or [])
+            return {
+                "account": profile.alias,
+                "mode": "web",
+                "space_id": str(res.get("space_id") or resolved_space),
+                "message_id": eff_mid,
+                "count": len(res.get("reactions") or []),
+                "reactions": res.get("reactions") or [],
+                "matched_by": res.get("matched_by", ""),
+            }
+
+        eff_mid = (message_id or "").strip()
+        if not eff_mid and text_match.strip():
+            needle = text_match.strip().lower()
+            cached = self.vault.get_messages(resolved_space, account=profile.alias, search=text_match, limit=5)
+            msgs = cached.get("messages") or []
+            if not msgs:
+                msgs = self.fetch_messages_live(resolved_space, account=profile.alias, max_messages=50)
+            for m in msgs:
+                if needle in str(m.get("text") or "").lower():
+                    eff_mid = str(m.get("message_id") or "")
+                    break
+        if not eff_mid:
+            raise LookupError(f"Message matching {text_match!r} was not found in {resolved_space}.")
+        return self.list_reactions(eff_mid, account=profile.alias)
+
     def add_reaction(
         self,
         message_id: str,
@@ -1170,34 +1335,135 @@ class GoogleChatClient:
         *,
         account: str | None = None,
         dry_run: bool = False,
+        space: str | None = None,
+        text_match: str | None = None,
     ) -> dict[str, Any]:
         profile = self.store.get_account(account)
-        space_id = message_id.split("/messages/", 1)[0] if "/messages/" in message_id else ""
+        target = self._resolve_web_reaction_target(
+            profile,
+            space=space,
+            message_id=message_id,
+            text_match=text_match,
+        )
+        space_id = target["space_id"]
         self.policy.ensure_send_allowed(account=profile.alias, space=space_id or None)
+        emoji_info = resolve_emoji_query(emoji)
+
         if dry_run:
-            return {"dry_run": True, "account": profile.alias, "message_id": message_id, "emoji": emoji}
+            return {
+                "dry_run": True,
+                "account": profile.alias,
+                "mode": profile.mode,
+                "space_id": space_id,
+                "message_id": target["message_id"] or message_id,
+                "emoji": emoji_info["emoji"],
+                "raw_emoji": emoji,
+            }
+
         if profile.mode == "web":
-            raise NotImplementedError("Adding reactions via REST requires `oauth` or `service_account` mode.")
+            if not space_id:
+                raise ValueError(
+                    "Could not determine target space for web reaction; "
+                    "pass a full `spaces/<id>/messages/<msg>` ID or `space`."
+                )
+            if not target["message_id"] and not target["text_match"]:
+                raise ValueError("Provide `message_id` or `text_match` to react to a message.")
+            res = self._web_add_reaction(
+                profile,
+                space_id,
+                emoji=emoji,
+                message_id=target["message_id"],
+                text_match=target["text_match"],
+                sender_match=target["sender_match"],
+            )
+            eff_mid = target["message_id"] or message_id
+            if eff_mid and isinstance(res.get("reactions"), list):
+                self.vault.update_message_reactions(profile.alias, eff_mid, res["reactions"])
+            return {
+                "dry_run": False,
+                "account": profile.alias,
+                "mode": "web",
+                "space_id": str(res.get("space_id") or space_id),
+                "message_id": eff_mid,
+                **{k: v for k, v in res.items() if k != "space_id"},
+            }
+
         raw = self._rest_request(
             profile,
             "POST",
             f"{message_id}/reactions",
-            json_body={"emoji": {"unicode": emoji}},
+            json_body={"emoji": {"unicode": emoji_info["emoji"]}},
         )
         return {"dry_run": False, "status": "reacted", "reaction": raw}
 
     def delete_reaction(
         self,
-        reaction_id: str,
+        reaction_id: str = "",
         *,
         account: str | None = None,
         dry_run: bool = True,
+        message_id: str = "",
+        emoji: str = "",
+        space: str | None = None,
+        text_match: str | None = None,
     ) -> dict[str, Any]:
         profile = self.store.get_account(account)
+        target = self._resolve_web_reaction_target(
+            profile,
+            space=space,
+            message_id=message_id,
+            reaction_id=reaction_id,
+            text_match=text_match,
+        )
+        space_id = target["space_id"]
+        eff_emoji = (emoji or target["emoji_from_reaction_id"] or "").strip()
+        self.policy.ensure_send_allowed(account=profile.alias, space=space_id or None)
+
         if dry_run:
-            return {"dry_run": True, "account": profile.alias, "reaction_id": reaction_id}
+            return {
+                "dry_run": True,
+                "account": profile.alias,
+                "mode": profile.mode,
+                "reaction_id": reaction_id,
+                "space_id": space_id,
+                "message_id": target["message_id"],
+                "emoji": eff_emoji,
+            }
+
         if profile.mode == "web":
-            raise NotImplementedError("Deleting reactions requires `oauth` or `service_account` mode.")
+            if not space_id:
+                raise ValueError(
+                    "Could not determine target space for web reaction removal; "
+                    "pass a full `spaces/<id>/messages/<msg>` ID or `space`."
+                )
+            if not target["message_id"] and not target["text_match"]:
+                raise ValueError("Deleting a reaction in web mode requires `message_id` (or `reaction_id`).")
+            if not eff_emoji:
+                raise ValueError(
+                    "Deleting a reaction in web mode requires `emoji` (or `reaction_id` encoding `/reactions/<emoji>`)."
+                )
+            res = self._web_delete_reaction(
+                profile,
+                space_id,
+                emoji=eff_emoji,
+                message_id=target["message_id"],
+                text_match=target["text_match"],
+                sender_match=target["sender_match"],
+            )
+            eff_mid = target["message_id"] or message_id
+            if eff_mid and isinstance(res.get("reactions"), list):
+                self.vault.update_message_reactions(profile.alias, eff_mid, res["reactions"])
+            return {
+                "dry_run": False,
+                "account": profile.alias,
+                "mode": "web",
+                "space_id": str(res.get("space_id") or space_id),
+                "message_id": eff_mid,
+                **{k: v for k, v in res.items() if k != "space_id"},
+            }
+
+        if not reaction_id:
+            raise ValueError("Deleting a reaction in REST mode requires `reaction_id`.")
         self._rest_request(profile, "DELETE", reaction_id)
         return {"dry_run": False, "status": "reaction_removed", "reaction_id": reaction_id}
 
@@ -1512,54 +1778,7 @@ class GoogleChatClient:
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         raw_items = page.evaluate(
-            r"""(maxCount) => {
-                const candidates = Array.from(
-                    document.querySelectorAll('c-wiz[data-topic-id], [data-message-id], [data-created-timestamp]')
-                ).filter(el => !el.closest('[data-group-id]'));
-                const nodes = candidates.length
-                    ? candidates
-                    : Array.from(document.querySelectorAll('[role="listitem"]')).filter(
-                        el => !el.hasAttribute('data-group-id') && !el.closest('[data-group-id]') && !el.closest('[role="navigation"]')
-                    );
-                const out = [];
-                const seen = new Set();
-                for (const el of nodes.slice(-Math.max(1, maxCount))) {
-                    const mid = (el.getAttribute('data-message-id') || el.getAttribute('data-id') || '').trim();
-                    const topicId = (el.getAttribute('data-topic-id') || '').trim();
-                    const creatorAttr = (
-                        el.getAttribute('data-creator-name')
-                        || el.getAttribute('data-name')
-                        || (el.querySelector('[data-creator-name], [data-name]')?.getAttribute('data-creator-name'))
-                        || (el.querySelector('[data-creator-name], [data-name]')?.getAttribute('data-name'))
-                        || ''
-                    ).trim();
-                    const tsAttr = (
-                        el.getAttribute('data-created-timestamp')
-                        || el.getAttribute('data-absolute-timestamp')
-                        || (el.querySelector('[data-absolute-timestamp]')?.getAttribute('data-absolute-timestamp'))
-                        || (el.querySelector('[data-created-timestamp]')?.getAttribute('data-created-timestamp'))
-                        || ''
-                    ).trim();
-                    const rawText = (el.innerText || '').trim();
-                    if (!rawText) continue;
-                    const lines = rawText.split('\n').map(s => s.trim()).filter(Boolean);
-                    if (!lines.length) continue;
-                    let sender = creatorAttr || lines[0] || 'Unknown';
-                    let bodyLines = creatorAttr ? lines.filter((ln, idx) => !(idx === 0 && ln === creatorAttr)) : lines.slice(1);
-                    const body = (bodyLines.join('\n') || rawText).trim();
-                    const dedupKey = mid || (sender + '|' + tsAttr + '|' + body.slice(0, 120));
-                    if (seen.has(dedupKey)) continue;
-                    seen.add(dedupKey);
-                    out.push({
-                        message_id: mid,
-                        thread_id: topicId,
-                        sender_name: sender,
-                        text: body,
-                        create_time: tsAttr,
-                    });
-                }
-                return out;
-            }""",
+            EXTRACT_WEB_MESSAGES_JS,
             int(limit),
         )
         messages: list[dict[str, Any]] = []
@@ -1591,6 +1810,12 @@ class GoogleChatClient:
             if thread_id and not thread_id.startswith("spaces/"):
                 thread_id = f"{space_id}/threads/{thread_id}"
 
+            parsed_reactions = [
+                _normalize_chip_record(r)
+                for r in (item.get("reactions") or [])
+                if isinstance(r, dict) and str(r.get("emoji") or "").strip()
+            ]
+
             messages.append(
                 {
                     "account": profile.alias,
@@ -1612,7 +1837,7 @@ class GoogleChatClient:
                     "text": text,
                     "formatted_text": text,
                     "mentions": [],
-                    "reactions": [],
+                    "reactions": parsed_reactions,
                     "attachments": [],
                     "cards": [],
                 }
@@ -2608,3 +2833,249 @@ class GoogleChatClient:
             "clicked_index": int(dl.get("clicked_index") or 0),
             "transport": str(dl.get("transport") or ""),
         }
+
+    def _run_web_space_action(
+        self,
+        profile: AccountProfile,
+        space_id: str,
+        page_fn: Callable[[Any, str, str], dict[str, Any]],
+        *,
+        status_text: str,
+        allow_fresh_tab_retry: bool = False,
+    ) -> dict[str, Any]:
+        """Navigate to `space_id` in web mode, wait for message DOM mount, and invoke `page_fn(page, space_id, space_name)`."""
+
+        def _op(context: Any, page: Any, transport: str) -> dict[str, Any]:
+            from_live = transport in ("twin_bridge", "live_browser_cdp")
+            self._ensure_chat_loaded(context, page, profile, from_live_browser=from_live)
+            resolved_id, web_gid, sp_type, resolved_name = self._resolve_live_space_target(
+                context,
+                page,
+                profile,
+                space_id,
+                from_live_browser=from_live,
+            )
+            self._navigate_web_space(
+                page,
+                profile,
+                resolved_id,
+                web_group_id=web_gid,
+                space_type=sp_type,
+            )
+            self._assert_space_url_loaded(
+                page,
+                profile,
+                resolved_id,
+                web_group_id=web_gid,
+                space_type=sp_type,
+            )
+            for _ in range(12):
+                try:
+                    has_msgs = page.evaluate(
+                        "() => Boolean(document.querySelector('[data-message-id], c-wiz[data-topic-id], [data-created-timestamp], [role=\"listitem\"]'))"
+                    )
+                    if has_msgs:
+                        break
+                except Exception:
+                    break
+                page.wait_for_timeout(250)
+
+            out = dict(page_fn(page, resolved_id, resolved_name) or {})
+            out["space_id"] = resolved_id
+            out["space_name"] = self.policy.redact_text(resolved_name)
+            out["transport"] = transport
+            self._persist_context_cookies(context, profile)
+            return out
+
+        target_space_url: str | None = None
+        if space_id.startswith("spaces/"):
+            slug = space_id.replace("spaces/", "").strip()
+            if slug:
+                target_space_url = f"{CHAT_WEB_ORIGIN}/u/{int(profile.authuser)}/app/chat/{slug}"
+
+        return self._run_web_page(
+            profile,
+            _op,
+            target_url=target_space_url,
+            status_text=status_text,
+            allow_fresh_tab_retry=allow_fresh_tab_retry,
+        )
+
+    def _web_list_reactions(
+        self,
+        profile: AccountProfile,
+        space_id: str,
+        *,
+        message_id: str = "",
+        text_match: str = "",
+        sender_match: str = "",
+    ) -> dict[str, Any]:
+        return self._run_with_web_session_retry(
+            profile,
+            lambda prof: self._web_list_reactions_once(
+                prof,
+                space_id,
+                message_id=message_id,
+                text_match=text_match,
+                sender_match=sender_match,
+            ),
+        )
+
+    def _web_list_reactions_once(
+        self,
+        profile: AccountProfile,
+        space_id: str,
+        *,
+        message_id: str = "",
+        text_match: str = "",
+        sender_match: str = "",
+    ) -> dict[str, Any]:
+        if self._is_live_web_profile(profile):
+            handled, proxied = self._try_daemon_bridge_execute(
+                "list_reactions_raw",
+                {
+                    "account": profile.alias,
+                    "space_id": space_id,
+                    "message_id": message_id,
+                    "text_match": text_match,
+                    "sender_match": sender_match,
+                },
+                timeout=120.0,
+            )
+            if handled:
+                return dict(proxied or {})
+
+        return self._run_web_space_action(
+            profile,
+            space_id,
+            lambda page, _sid, _sname: list_reactions_on_page(
+                page,
+                message_id=message_id,
+                text_match=text_match,
+                sender_match=sender_match,
+            ),
+            status_text=f"Reading reactions in {space_id}…",
+            allow_fresh_tab_retry=True,
+        )
+
+    def _web_add_reaction(
+        self,
+        profile: AccountProfile,
+        space_id: str,
+        *,
+        emoji: str,
+        message_id: str = "",
+        text_match: str = "",
+        sender_match: str = "",
+    ) -> dict[str, Any]:
+        return self._run_with_web_session_retry(
+            profile,
+            lambda prof: self._web_add_reaction_once(
+                prof,
+                space_id,
+                emoji=emoji,
+                message_id=message_id,
+                text_match=text_match,
+                sender_match=sender_match,
+            ),
+        )
+
+    def _web_add_reaction_once(
+        self,
+        profile: AccountProfile,
+        space_id: str,
+        *,
+        emoji: str,
+        message_id: str = "",
+        text_match: str = "",
+        sender_match: str = "",
+    ) -> dict[str, Any]:
+        if self._is_live_web_profile(profile):
+            handled, proxied = self._try_daemon_bridge_execute(
+                "add_reaction_raw",
+                {
+                    "account": profile.alias,
+                    "space_id": space_id,
+                    "emoji": emoji,
+                    "message_id": message_id,
+                    "text_match": text_match,
+                    "sender_match": sender_match,
+                },
+                timeout=120.0,
+            )
+            if handled:
+                return dict(proxied or {})
+
+        return self._run_web_space_action(
+            profile,
+            space_id,
+            lambda page, _sid, _sname: add_reaction_on_page(
+                page,
+                emoji,
+                message_id=message_id,
+                text_match=text_match,
+                sender_match=sender_match,
+            ),
+            status_text=f"Adding {emoji} reaction in {space_id}…",
+        )
+
+    def _web_delete_reaction(
+        self,
+        profile: AccountProfile,
+        space_id: str,
+        *,
+        emoji: str,
+        message_id: str = "",
+        text_match: str = "",
+        sender_match: str = "",
+    ) -> dict[str, Any]:
+        return self._run_with_web_session_retry(
+            profile,
+            lambda prof: self._web_delete_reaction_once(
+                prof,
+                space_id,
+                emoji=emoji,
+                message_id=message_id,
+                text_match=text_match,
+                sender_match=sender_match,
+            ),
+        )
+
+    def _web_delete_reaction_once(
+        self,
+        profile: AccountProfile,
+        space_id: str,
+        *,
+        emoji: str,
+        message_id: str = "",
+        text_match: str = "",
+        sender_match: str = "",
+    ) -> dict[str, Any]:
+        if self._is_live_web_profile(profile):
+            handled, proxied = self._try_daemon_bridge_execute(
+                "delete_reaction_raw",
+                {
+                    "account": profile.alias,
+                    "space_id": space_id,
+                    "emoji": emoji,
+                    "message_id": message_id,
+                    "text_match": text_match,
+                    "sender_match": sender_match,
+                },
+                timeout=120.0,
+            )
+            if handled:
+                return dict(proxied or {})
+
+        return self._run_web_space_action(
+            profile,
+            space_id,
+            lambda page, _sid, _sname: delete_reaction_on_page(
+                page,
+                emoji,
+                message_id=message_id,
+                text_match=text_match,
+                sender_match=sender_match,
+            ),
+            status_text=f"Removing {emoji} reaction in {space_id}…",
+        )

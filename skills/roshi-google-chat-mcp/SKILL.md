@@ -53,7 +53,7 @@ The **Buddha of Automated Communication** for **Google Chat** — connects Antig
   - `send_webhook_message(webhook, text, thread_key=..., dry_run=True)`
   - `manage_message(action="update"|"delete", message_id=..., new_text=..., dry_run=True)`
   - Always confirm exact destination, text/voice/card, and attachments with the user before setting `dry_run=False`.
-- **Reactions**: `manage_reaction(action="list"|"add"|"delete", message_id=..., emoji="✅")`.
+- **Reactions (`oauth`, `service_account`, and `web` modes)**: `manage_reaction(action="list"|"add"|"delete", message_id=..., emoji="✅", space=..., text_match=..., dry_run=...)` — in `mode="web"`, reads live reaction chips (`count`, `reacted_by_me`, `aria_label`), adds via existing chip +1 or Google Chat's emoji picker (supporting Unicode emojis and shortcodes), and removes via `reaction_id` or `message_id` + `emoji`. Also scraped automatically during `get_messages` / `sync_spaces`.
 - **Scheduled Outbox Queue**: `manage_scheduled_messages(action="schedule"|"list"|"cancel"|"process", space=..., text=..., send_at=...|delay_minutes=...)`.
 
 ## 5. Lockable Privacy Policy & Declarative Watch Automation

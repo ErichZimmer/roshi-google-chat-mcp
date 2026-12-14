@@ -1253,7 +1253,11 @@ def manage_message(
 
 @mcp.tool(
     title="Manage Emoji Reactions",
-    description="List (`action='list'`), add (`action='add'`), or remove (`action='delete'`) emoji reactions on a message.",
+    description=(
+        "List (`action='list'`), add (`action='add'`), or remove (`action='delete'`) emoji reactions on a message "
+        "across REST API v1 and zero-GCP Web Mode (`mode='web'`). In web mode, supports Unicode emojis or shortcodes "
+        "and `delete` via either `reaction_id` or `message_id` + `emoji`."
+    ),
     annotations=ToolAnnotations(
         title="Manage Emoji Reactions",
         read_only_hint=False,
@@ -1269,21 +1273,84 @@ def manage_reaction(
     reaction_id: str = "",
     account: str | None = None,
     dry_run: bool = False,
+    space: str | None = None,
+    text_match: str | None = None,
 ) -> dict[str, Any]:
-    """List, add, or delete Unicode emoji reactions."""
+    """List, add, or delete Unicode/shortcode emoji reactions across REST and Web modes."""
     act = action.strip().lower()
     if act == "list":
-        if not message_id:
-            raise ValueError("action='list' requires `message_id`.")
-        return client.list_reactions(message_id, account=account)
+        if not message_id and not (space and text_match):
+            raise ValueError("action='list' requires `message_id` (or `space` + `text_match`).")
+        try:
+            if space and text_match and not message_id:
+                return client.list_message_reactions(
+                    space,
+                    message_id=message_id,
+                    text_match=text_match,
+                    account=account,
+                )
+            return client.list_reactions(
+                message_id,
+                account=account,
+                space=space,
+                text_match=text_match,
+            )
+        except Exception as exc:
+            return _structured_tool_error(
+                exc,
+                action=act,
+                account=account,
+                space=space,
+                message_id=message_id,
+            )
     if act == "add":
-        if not message_id or not emoji:
-            raise ValueError("action='add' requires `message_id` and `emoji` (e.g. '✅').")
-        return client.add_reaction(message_id, emoji, account=account, dry_run=dry_run)
+        if (not message_id and not (space and text_match)) or not emoji:
+            raise ValueError("action='add' requires (`message_id` or `space` + `text_match`) and `emoji` (e.g. '✅').")
+        try:
+            return client.add_reaction(
+                message_id,
+                emoji,
+                account=account,
+                dry_run=dry_run,
+                space=space,
+                text_match=text_match,
+            )
+        except Exception as exc:
+            return _structured_tool_error(
+                exc,
+                action=act,
+                dry_run=dry_run,
+                account=account,
+                space=space,
+                message_id=message_id,
+                emoji=emoji,
+            )
     if act == "delete":
-        if not reaction_id:
-            raise ValueError("action='delete' requires `reaction_id`.")
-        return client.delete_reaction(reaction_id, account=account, dry_run=dry_run)
+        if not reaction_id and not ((message_id or (space and text_match)) and emoji):
+            raise ValueError(
+                "action='delete' requires `reaction_id` or both `message_id` (or `space` + `text_match`) and `emoji`."
+            )
+        try:
+            return client.delete_reaction(
+                reaction_id,
+                account=account,
+                dry_run=dry_run,
+                message_id=message_id,
+                emoji=emoji,
+                space=space,
+                text_match=text_match,
+            )
+        except Exception as exc:
+            return _structured_tool_error(
+                exc,
+                action=act,
+                dry_run=dry_run,
+                account=account,
+                space=space,
+                message_id=message_id,
+                emoji=emoji,
+                reaction_id=reaction_id,
+            )
     raise ValueError("Invalid action. Use 'list', 'add', or 'delete'.")
 
 

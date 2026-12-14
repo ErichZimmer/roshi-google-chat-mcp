@@ -803,7 +803,7 @@ class TestRoshiGoogleChatMCP(unittest.TestCase):
         )
 
         # Validate version consistency across manifests & package
-        self.assertEqual(__version__, "0.3.6")
+        self.assertEqual(__version__, "0.3.7")
         self.assertIn(f'version = "{__version__}"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         for rel in (
             "plugin.json",
@@ -918,6 +918,380 @@ class TestRoshiGoogleChatMCP(unittest.TestCase):
             self.assertEqual(res["account"]["email"], "jane@example.com")
             loaded = self.store.load_cookies_list(self.store.get_account("tb_chat"))
             self.assertEqual(loaded[0]["value"], "tb-sap")
+
+    def test_14_web_reactions_scraping_vault_and_redaction(self) -> None:
+        from unittest import mock as _mock
+        from gchat_mcp.reactions_web import resolve_emoji_query
+
+        # Shortcode and Unicode resolution
+        q_thumb = resolve_emoji_query(":thumbsup:")
+        self.assertEqual(q_thumb["emoji"], "👍")
+        self.assertIn("thumbs up", q_thumb["search_terms"])
+        q_check = resolve_emoji_query("✅")
+        self.assertEqual(q_check["canonical"], "✅")
+        self.assertIn("check mark", q_check["search_terms"])
+
+        prof = self.store.upsert_account(
+            AccountProfile(
+                alias="web_roshi",
+                mode="web",
+                email="roshi@gmail.com",
+                extra={"auth_source": "twin_bridge", "browser": "chrome"},
+            ),
+            make_default=True,
+        )
+        self.vault.upsert_space(
+            prof.alias,
+            {"space_id": "spaces/koT0BaAAAAE", "display_name": "Sangha Web", "space_type": "SPACE"},
+            account_email=prof.email,
+        )
+
+        fake_page = _mock.MagicMock()
+        fake_page.url = "https://chat.google.com/u/0/app/chat/koT0BaAAAAE"
+        fake_page.evaluate.return_value = [
+            {
+                "message_id": "NAHtRXE0raQ",
+                "thread_id": "t100",
+                "sender_name": "Johanna",
+                "text": "Deployment complete for roshi@example.com!",
+                "create_time": "1781517600000",
+                "reactions": [
+                    {
+                        "emoji": "👍",
+                        "count": 1,
+                        "reacted_by_me": False,
+                        "aria_label": "👍 reaction. 1 other person reacted. Press Shift + Enter to view people who reacted.",
+                        "senders": [],
+                    },
+                    {
+                        "emoji": "✅",
+                        "count": 2,
+                        "reacted_by_me": True,
+                        "aria_label": "✅ reaction. You and 1 other person reacted.",
+                        "senders": [],
+                    },
+                ],
+            }
+        ]
+        extracted = GoogleChatClient._extract_web_messages(
+            fake_page, prof, "spaces/koT0BaAAAAE", "Sangha Web", limit=20
+        )
+        self.assertEqual(len(extracted), 1)
+        self.assertEqual(extracted[0]["message_id"], "spaces/koT0BaAAAAE/messages/NAHtRXE0raQ")
+        self.assertEqual(len(extracted[0]["reactions"]), 2)
+        self.assertFalse(extracted[0]["reactions"][0]["reacted_by_me"])
+        self.assertTrue(extracted[0]["reactions"][1]["reacted_by_me"])
+
+        # Sync stores structured reactions and get_messages returns them cleanly
+        client = GoogleChatClient(store=self.store, policy=self.policy, vault=self.vault, allow_daemon_proxy=False)
+        with _mock.patch.object(client, "fetch_messages_live", return_value=extracted):
+            synced = client.sync_space("spaces/koT0BaAAAAE", account=prof.alias, download_media=False)
+            self.assertEqual(synced["added"], 1)
+
+        got = self.vault.get_messages("spaces/koT0BaAAAAE", account=prof.alias)
+        self.assertEqual(got["count"], 1)
+        rx = got["messages"][0]["reactions"]
+        self.assertEqual(rx[0]["emoji"], "👍")
+        self.assertEqual(rx[0]["count"], 1)
+        self.assertFalse(rx[0]["reacted_by_me"])
+        self.assertEqual(rx[1]["emoji"], "✅")
+        self.assertTrue(rx[1]["reacted_by_me"])
+
+        # vault.get_message resolves both full ID and short ID
+        by_short = self.vault.get_message("NAHtRXE0raQ", account=prof.alias)
+        self.assertIsNotNone(by_short)
+        self.assertEqual(by_short["message_id"], "spaces/koT0BaAAAAE/messages/NAHtRXE0raQ")
+
+        # Policy redaction covers reaction aria_label cleanly
+        self.policy.enable_redaction_preset("email")
+        red_msg, _ = self.policy.redact_message(
+            {
+                **extracted[0],
+                "reactions": [
+                    {
+                        "emoji": "👍",
+                        "count": 1,
+                        "reacted_by_me": False,
+                        "aria_label": "👍 reaction. secret.user@example.com reacted.",
+                        "senders": ["secret.user@example.com"],
+                    }
+                ],
+            }
+        )
+        self.assertNotIn("secret.user@example.com", red_msg["reactions"][0]["aria_label"])
+        self.assertNotIn("secret.user@example.com", red_msg["reactions"][0]["senders"][0])
+
+    def test_15_web_manage_reaction_list_add_delete_and_vault_lookup(self) -> None:
+        from unittest import mock as _mock
+        from gchat_mcp import cli, server
+
+        prof = self.store.upsert_account(
+            AccountProfile(
+                alias="web_kit",
+                mode="web",
+                email="kit@gmail.com",
+                extra={"auth_source": "twin_bridge", "browser": "chrome"},
+            ),
+            make_default=True,
+        )
+        self.vault.upsert_space(
+            prof.alias,
+            {"space_id": "spaces/koT0BaAAAAE", "display_name": "TWiN Room", "space_type": "SPACE", "web_group_id": "space/koT0BaAAAAE"},
+            account_email=prof.email,
+        )
+        # Seed a web_sent_* message (does NOT have a server data-message-id in DOM!)
+        self.vault.upsert_message(
+            prof.alias,
+            {
+                "space_id": "spaces/koT0BaAAAAE",
+                "space_name": "TWiN Room",
+                "message_id": "spaces/koT0BaAAAAE/messages/web_sent_1781517600000",
+                "sender_name": "kit@gmail.com",
+                "create_time": "2026-06-15T10:00:00Z",
+                "create_time_ms": 1781517600000,
+                "text": "Hello from Kit web send!",
+                "reactions": [],
+            },
+            account_email=prof.email,
+        )
+
+        # Stateful fake DOM page simulating live reaction chips + emoji picker
+        state: dict[str, Any] = {
+            "chips": [
+                {
+                    "emoji": "👍",
+                    "count": 1,
+                    "reacted_by_me": False,
+                    "aria_label": "👍 reaction. 1 other person reacted. Press Shift + Enter to view people who reacted.",
+                    "senders": [],
+                },
+                {
+                    "emoji": "🙏",
+                    "count": 1,
+                    "reacted_by_me": True,
+                    "aria_label": "🙏 reaction. You reacted. Press Shift + Enter to view people who reacted.",
+                    "senders": [],
+                },
+            ],
+            "picker_open": False,
+            "fail_picker": False,
+            "last_match_opts": None,
+        }
+
+        class _FakeReactionPage:
+            url = "https://chat.google.com/u/0/app/chat/koT0BaAAAAE"
+
+            def wait_for_timeout(self, _ms: float) -> None:
+                pass
+
+            def locator(self, _sel: str) -> Any:
+                loc = _mock.MagicMock()
+                loc.first.count.return_value = 0
+                return loc
+
+            def evaluate(self, script: str, arg: Any = None) -> Any:
+                s = str(script)
+                if "location.href" in s and "document.querySelector" not in s:
+                    return self.url
+                if "Audio Recording Dialog" in s and "textbox" in s:
+                    return False
+                if "document.querySelector('[data-message-id]" in s and len(s) < 200:
+                    return True
+                if "__extractReactionChipsWithNodes" in s and "__findAddReactionBtn" in s and "pickerOpen" not in s:
+                    # Distinguish list vs hover/add vs delete
+                    if "status: 'not_reacted'" in s:
+                        # _DELETE_REACTION_CHIP_JS
+                        state["last_match_opts"] = dict(arg or {})
+                        canon = str((arg or {}).get("canonical") or "")
+                        for idx, c in enumerate(list(state["chips"])):
+                            if c["reacted_by_me"] and (not canon or c["emoji"].replace("\ufe0f", "") == canon):
+                                if c["count"] > 1:
+                                    c["count"] -= 1
+                                    c["reacted_by_me"] = False
+                                else:
+                                    state["chips"].pop(idx)
+                                return {"found": True, "status": "clicked_chip", "matchedBy": "text_match", "emoji": c["emoji"]}
+                        return {"found": True, "status": "not_reacted", "matchedBy": "text_match", "reactions": list(state["chips"])}
+
+                    if "action: 'already_reacted'" in s:
+                        # _HOVER_AND_OPEN_PICKER_JS
+                        state["last_match_opts"] = dict(arg or {})
+                        canon = str((arg or {}).get("canonical") or "")
+                        for c in state["chips"]:
+                            if canon and c["emoji"].replace("\ufe0f", "") == canon:
+                                if c["reacted_by_me"]:
+                                    return {"found": True, "action": "already_reacted", "matchedBy": "text_match", "emoji": c["emoji"], "reactions": list(state["chips"])}
+                                c["count"] += 1
+                                c["reacted_by_me"] = True
+                                c["aria_label"] = f"{c['emoji']} reaction. You and 1 other person reacted."
+                                return {"found": True, "action": "clicked_chip", "matchedBy": "text_match", "emoji": c["emoji"]}
+                        return {"found": True, "action": "clicked_add_button", "matchedBy": "text_match", "coords": {"x": 100, "y": 200}}
+
+                    # _LIST_MESSAGE_REACTIONS_JS
+                    state["last_match_opts"] = dict(arg or {})
+                    return {
+                        "found": True,
+                        "matchedBy": "text_match" if not str((arg or {}).get("short_id") or "").startswith("NAHt") else "message_id",
+                        "domMessageId": "DOM_MSG_1",
+                        "reactions": list(state["chips"]),
+                    }
+
+                if "findPickerRoot" in s:
+                    if state["fail_picker"]:
+                        return {"pickerOpen": False}
+                    state["picker_open"] = True
+                    query = str((arg or {}).get("search_query") or "")
+                    if query:
+                        return {"pickerOpen": True, "selected": False, "searched": True, "searchQuery": query}
+                    canon = str((arg or {}).get("canonical") or "")
+                    chosen = canon or "✅"
+                    if not any(c["emoji"].replace("\ufe0f", "") == chosen for c in state["chips"]):
+                        state["chips"].append(
+                            {
+                                "emoji": chosen,
+                                "count": 1,
+                                "reacted_by_me": True,
+                                "aria_label": f"{chosen} reaction. You reacted.",
+                                "senders": [],
+                            }
+                        )
+                    return {"pickerOpen": True, "selected": True, "emoji": chosen, "coords": {"x": 220, "y": 320}}
+
+                return None
+
+        fake_page = _FakeReactionPage()
+        fake_ctx = _mock.MagicMock()
+        fake_ctx.cookies.return_value = [{"name": "SAPISID", "value": "web-sap", "domain": ".google.com", "path": "/"}]
+        mock_bridge = _mock.MagicMock()
+        mock_bridge.run_on_live_tab.side_effect = lambda _b, cb, **_kw: cb(fake_ctx, fake_page, "twin_bridge")
+
+        client = GoogleChatClient(
+            store=self.store,
+            policy=self.policy,
+            vault=self.vault,
+            cdp_bridge=mock_bridge,
+            allow_daemon_proxy=False,
+        )
+
+        with _mock.patch.object(server, "store", self.store), _mock.patch.object(
+            server, "vault", self.vault
+        ), _mock.patch.object(server, "client", client):
+            # 1. Dry-run previews (add & delete by message_id + emoji)
+            prev_add = server.manage_reaction(
+                action="add",
+                message_id="spaces/koT0BaAAAAE/messages/web_sent_1781517600000",
+                emoji=":white_check_mark:",
+                account=prof.alias,
+                dry_run=True,
+            )
+            self.assertTrue(prev_add["dry_run"])
+            self.assertEqual(prev_add["emoji"], "✅")
+            self.assertEqual(mock_bridge.run_on_live_tab.call_count, 0)
+
+            prev_del = server.manage_reaction(
+                action="delete",
+                message_id="spaces/koT0BaAAAAE/messages/web_sent_1781517600000",
+                emoji="🙏",
+                account=prof.alias,
+                dry_run=True,
+            )
+            self.assertTrue(prev_del["dry_run"])
+            self.assertEqual(prev_del["emoji"], "🙏")
+            self.assertEqual(mock_bridge.run_on_live_tab.call_count, 0)
+
+            # 2. List reactions on vaulted web_sent_* message -> resolves text_match from vault!
+            listed = server.manage_reaction(
+                action="list",
+                message_id="spaces/koT0BaAAAAE/messages/web_sent_1781517600000",
+                account=prof.alias,
+            )
+            self.assertEqual(listed["mode"], "web")
+            self.assertEqual(listed["count"], 2)
+            self.assertEqual(state["last_match_opts"]["text_match"], "Hello from Kit web send!")
+
+            # 3. Add already-reacted emoji -> returns status='already_reacted'
+            already = server.manage_reaction(
+                action="add",
+                message_id="spaces/koT0BaAAAAE/messages/web_sent_1781517600000",
+                emoji="🙏",
+                account=prof.alias,
+                dry_run=False,
+            )
+            self.assertEqual(already["status"], "already_reacted")
+
+            # 4. Add existing chip where reacted_by_me=False -> clicks chip directly (+1)
+            plus_one = server.manage_reaction(
+                action="add",
+                message_id="spaces/koT0BaAAAAE/messages/web_sent_1781517600000",
+                emoji="👍",
+                account=prof.alias,
+                dry_run=False,
+            )
+            self.assertEqual(plus_one["status"], "reacted")
+            self.assertEqual(plus_one["method"], "chip_click")
+            self.assertTrue(plus_one["reacted_by_me"])
+
+            # 5. Add new emoji via picker (shortcode ':rocket:' -> '🚀')
+            picked = server.manage_reaction(
+                action="add",
+                message_id="spaces/koT0BaAAAAE/messages/web_sent_1781517600000",
+                emoji=":rocket:",
+                account=prof.alias,
+                dry_run=False,
+            )
+            self.assertEqual(picked["status"], "reacted")
+            self.assertEqual(picked["method"], "emoji_picker")
+            self.assertEqual(picked["emoji"], "🚀")
+
+            # Vault was synced with updated reactions!
+            vaulted_after_add = self.vault.get_message(
+                "spaces/koT0BaAAAAE/messages/web_sent_1781517600000", account=prof.alias
+            )
+            self.assertTrue(any(r["emoji"] == "🚀" and r["reacted_by_me"] for r in vaulted_after_add["reactions"]))
+
+            # 6. Delete reaction by message_id + emoji (no reaction_id required!)
+            removed = server.manage_reaction(
+                action="delete",
+                message_id="spaces/koT0BaAAAAE/messages/web_sent_1781517600000",
+                emoji="🙏",
+                account=prof.alias,
+                dry_run=False,
+            )
+            self.assertEqual(removed["status"], "reaction_removed")
+            self.assertFalse(removed["reacted_by_me"])
+
+            # Deleting again when already removed is cleanly idempotent ('not_reacted')
+            removed_again = server.manage_reaction(
+                action="delete",
+                message_id="spaces/koT0BaAAAAE/messages/web_sent_1781517600000",
+                emoji="🙏",
+                account=prof.alias,
+                dry_run=False,
+            )
+            self.assertEqual(removed_again["status"], "not_reacted")
+
+            # 7. Graceful RuntimeError when emoji picker fails to open
+            state["fail_picker"] = True
+            err_res = server.manage_reaction(
+                action="add",
+                message_id="spaces/koT0BaAAAAE/messages/web_sent_1781517600000",
+                emoji="🔥",
+                account=prof.alias,
+                dry_run=False,
+            )
+            self.assertEqual(err_res["status"], "error")
+            self.assertEqual(err_res["error_type"], "RuntimeError")
+            self.assertIn("emoji picker", err_res["error"].lower())
+
+        # 8. Argument validation & CLI parser parity
+        with self.assertRaises(ValueError):
+            server.manage_reaction(action="delete", account=prof.alias)
+        parser = cli.build_parser()
+        args_rx = parser.parse_args(["react", "delete", "--message-id", "spaces/S1/messages/m1", "--emoji", "👍", "--dry-run"])
+        self.assertEqual(args_rx.cmd, "react")
+        self.assertEqual(args_rx.rx_cmd, "delete")
+        self.assertEqual(args_rx.emoji, "👍")
+        self.assertTrue(args_rx.dry_run)
 
 
 if __name__ == "__main__":

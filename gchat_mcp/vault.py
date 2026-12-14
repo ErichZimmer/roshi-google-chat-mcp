@@ -850,6 +850,68 @@ class ChatVault:
             },
         }
 
+    def get_message(
+        self,
+        message_id: str,
+        *,
+        account: str | None = None,
+        space_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Look up a single vaulted message by full `message_id` or short suffix, enforcing privacy policy."""
+        mid = (message_id or "").strip()
+        if not mid:
+            return None
+        with self._connect() as conn:
+            sql = "SELECT * FROM messages WHERE message_id = ?"
+            params: list[Any] = [mid]
+            if account:
+                sql += " AND account = ?"
+                params.append(account)
+            if space_id:
+                sql += " AND space_id = ?"
+                params.append(space_id)
+            sql += " ORDER BY create_time_ms DESC LIMIT 1"
+            row = conn.execute(sql, params).fetchone()
+
+            if row is None and "/messages/" not in mid:
+                sql2 = "SELECT * FROM messages WHERE message_id LIKE ? ESCAPE '\\'"
+                escaped_mid = mid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                params2: list[Any] = [f"%/messages/{escaped_mid}"]
+                if account:
+                    sql2 += " AND account = ?"
+                    params2.append(account)
+                if space_id:
+                    sql2 += " AND space_id = ?"
+                    params2.append(space_id)
+                sql2 += " ORDER BY create_time_ms DESC LIMIT 1"
+                row = conn.execute(sql2, params2).fetchone()
+
+        if row is None:
+            return None
+        msg = self._row_to_message(row)
+        self.policy.ensure_space_allowed({"space_id": msg["space_id"], "display_name": msg["space_name"]}, account=msg["account"])
+        if self.policy.is_message_ignored(msg):
+            raise PermissionError(f"Message {mid!r} is blocked by local privacy ignore policy.")
+        return self.policy.redact_message(msg)[0]
+
+    def update_message_reactions(
+        self,
+        account: str,
+        message_id: str,
+        reactions: list[dict[str, Any]],
+    ) -> bool:
+        """Refresh `reactions_json` on an existing vaulted message without altering edit history."""
+        mid = (message_id or "").strip()
+        if not account or not mid:
+            return False
+        mkey = f"{account}::{mid}"
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE messages SET reactions_json = ?, synced_at = ? WHERE message_key = ?",
+                (json.dumps(list(reactions or []), ensure_ascii=False), now_iso(), mkey),
+            )
+            return cur.rowcount > 0
+
     def search_messages(
         self,
         query: str = "",

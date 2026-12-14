@@ -603,6 +603,19 @@ class PrivacyPolicy:
                 if isinstance(r.get("sender_name"), str):
                     r["sender_name"], n = self.redact_text_with_count(r["sender_name"])
                     total += n
+                if isinstance(r.get("aria_label"), str) and r["aria_label"]:
+                    r["aria_label"], n = self.redact_text_with_count(r["aria_label"])
+                    total += n
+                if isinstance(r.get("senders"), list):
+                    red_senders = []
+                    for s in r["senders"]:
+                        if isinstance(s, str):
+                            rs, n = self.redact_text_with_count(s)
+                            total += n
+                            red_senders.append(rs)
+                        else:
+                            red_senders.append(s)
+                    r["senders"] = red_senders
                 kept_reactions.append(r)
             copy["reactions"] = kept_reactions
 

@@ -203,6 +203,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_dv.add_argument("--account", default=None)
     p_dv.add_argument("--message-id", default=None)
 
+    # react
+    p_rx = sub.add_parser("react", help="List, add, or delete emoji reactions (REST & Web modes)")
+    rx_sub = p_rx.add_subparsers(dest="rx_cmd", required=True)
+    p_rxl = rx_sub.add_parser("list", help="List reactions on a message")
+    p_rxl.add_argument("--message-id", default="")
+    p_rxl.add_argument("--space", default=None)
+    p_rxl.add_argument("--text-match", default="")
+    p_rxl.add_argument("--account", default=None)
+    p_rxa = rx_sub.add_parser("add", help="Add an emoji reaction to a message")
+    p_rxa.add_argument("emoji")
+    p_rxa.add_argument("--message-id", default="")
+    p_rxa.add_argument("--space", default=None)
+    p_rxa.add_argument("--text-match", default="")
+    p_rxa.add_argument("--account", default=None)
+    p_rxa.add_argument("--dry-run", action="store_true")
+    p_rxd = rx_sub.add_parser("delete", help="Remove your emoji reaction from a message")
+    p_rxd.add_argument("--reaction-id", default="")
+    p_rxd.add_argument("--message-id", default="")
+    p_rxd.add_argument("--emoji", default="")
+    p_rxd.add_argument("--space", default=None)
+    p_rxd.add_argument("--text-match", default="")
+    p_rxd.add_argument("--account", default=None)
+    p_rxd.add_argument("--dry-run", action="store_true")
+
     # webhook
     p_wh = sub.add_parser("webhook", help="Manage and send via Incoming Webhooks")
     wh_sub = p_wh.add_subparsers(dest="wh_cmd", required=True)
@@ -527,6 +551,51 @@ def main(argv: list[str] | None = None) -> int:
                 message_id=args.message_id,
             )
         )
+        return 0
+
+    if args.cmd == "react":
+        if args.rx_cmd == "list":
+            if args.space and args.text_match and not args.message_id:
+                _print_json(
+                    client.list_message_reactions(
+                        args.space,
+                        message_id=args.message_id,
+                        text_match=args.text_match,
+                        account=args.account,
+                    )
+                )
+            else:
+                _print_json(
+                    client.list_reactions(
+                        args.message_id,
+                        account=args.account,
+                        space=args.space,
+                        text_match=args.text_match or None,
+                    )
+                )
+        elif args.rx_cmd == "add":
+            _print_json(
+                client.add_reaction(
+                    args.message_id,
+                    args.emoji,
+                    account=args.account,
+                    dry_run=args.dry_run,
+                    space=args.space,
+                    text_match=args.text_match or None,
+                )
+            )
+        elif args.rx_cmd == "delete":
+            _print_json(
+                client.delete_reaction(
+                    args.reaction_id,
+                    account=args.account,
+                    dry_run=args.dry_run,
+                    message_id=args.message_id,
+                    emoji=args.emoji,
+                    space=args.space,
+                    text_match=args.text_match or None,
+                )
+            )
         return 0
 
     if args.cmd == "webhook":

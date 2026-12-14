@@ -3940,6 +3940,35 @@ class HostingManager:
                     output_path=payload.get("output_path"),
                     message_id=payload.get("message_id"),
                 )
+            elif op == "list_reactions_raw":
+                prof = store.get_account(payload.get("account"))
+                res = cli_obj._web_list_reactions_once(
+                    prof,
+                    str(payload.get("space_id") or ""),
+                    message_id=str(payload.get("message_id") or ""),
+                    text_match=str(payload.get("text_match") or ""),
+                    sender_match=str(payload.get("sender_match") or ""),
+                )
+            elif op == "add_reaction_raw":
+                prof = store.get_account(payload.get("account"))
+                res = cli_obj._web_add_reaction_once(
+                    prof,
+                    str(payload.get("space_id") or ""),
+                    emoji=str(payload.get("emoji") or ""),
+                    message_id=str(payload.get("message_id") or ""),
+                    text_match=str(payload.get("text_match") or ""),
+                    sender_match=str(payload.get("sender_match") or ""),
+                )
+            elif op == "delete_reaction_raw":
+                prof = store.get_account(payload.get("account"))
+                res = cli_obj._web_delete_reaction_once(
+                    prof,
+                    str(payload.get("space_id") or ""),
+                    emoji=str(payload.get("emoji") or ""),
+                    message_id=str(payload.get("message_id") or ""),
+                    text_match=str(payload.get("text_match") or ""),
+                    sender_match=str(payload.get("sender_match") or ""),
+                )
             elif op == "send_voice_message":
                 res = cli_obj.send_voice_message(
                     str(payload.get("space") or ""),
