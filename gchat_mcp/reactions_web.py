@@ -90,41 +90,41 @@ EMOJI_SHORTCODE_MAP: dict[str, str] = {
 
 # Preferred Google Chat emoji picker search terms keyed by VS16-stripped Unicode emoji
 EMOJI_SEARCH_NAME_MAP: dict[str, list[str]] = {
-    "👍": ["thumbs up", "+1"],
-    "👎": ["thumbs down", "-1"],
-    "❤": ["red heart", "heart"],
-    "✅": ["check mark", "white heavy check mark"],
-    "✔": ["check mark"],
-    "❌": ["cross mark"],
+    "👍": ["thumbs", "thumbs up", "+1"],
+    "👎": ["thumbs", "thumbs down", "-1"],
+    "❤": ["heart", "red heart"],
+    "✅": ["check", "check mark", "white heavy check mark"],
+    "✔": ["check", "check mark"],
+    "❌": ["cross", "cross mark"],
     "👀": ["eyes"],
-    "🎉": ["party popper", "tada"],
-    "🙏": ["folded hands", "pray"],
+    "🎉": ["party", "tada"],
+    "🙏": ["pray", "folded hands"],
     "🔥": ["fire"],
     "🚀": ["rocket"],
-    "💯": ["100", "hundred points"],
-    "😂": ["tears of joy", "joy"],
-    "😄": ["grinning face with smiling eyes", "smile"],
-    "😀": ["grinning face"],
-    "😊": ["smiling face with smiling eyes"],
+    "💯": ["100", "hundred"],
+    "😂": ["joy", "tears"],
+    "😄": ["smile", "grinning"],
+    "😀": ["grinning"],
+    "😊": ["smile", "blush"],
     "😍": ["heart eyes"],
-    "🤔": ["thinking face", "thinking"],
-    "👏": ["clapping hands", "clap"],
-    "👋": ["waving hand", "wave"],
+    "🤔": ["thinking"],
+    "👏": ["clap", "clapping"],
+    "👋": ["wave", "waving"],
     "⭐": ["star"],
     "✨": ["sparkles"],
     "⚠": ["warning"],
-    "🥳": ["partying face"],
-    "💪": ["flexed biceps", "muscle"],
+    "🥳": ["party"],
+    "💪": ["muscle", "biceps"],
     "😎": ["sunglasses"],
-    "😭": ["loudly crying face"],
-    "🤯": ["exploding head"],
-    "🙌": ["raising hands"],
-    "👌": ["ok hand"],
-    "💡": ["light bulb"],
+    "😭": ["cry", "crying"],
+    "🤯": ["exploding"],
+    "🙌": ["hands", "raising"],
+    "👌": ["ok"],
+    "💡": ["bulb", "light"],
     "🔔": ["bell"],
-    "📌": ["pushpin"],
+    "📌": ["pin", "pushpin"],
     "📝": ["memo"],
-    "☕": ["hot beverage", "coffee"],
+    "☕": ["coffee"],
     "🏆": ["trophy"],
 }
 
@@ -259,6 +259,13 @@ const __findAddReactionBtn = (root) => {
 
 const __findMessageReactionScope = (el) => {
   if (!el) return null;
+  if (el.getAttribute && el.getAttribute('role') === 'group' && (el.hasAttribute('data-id') || el.hasAttribute('data-message-multiplat-item-id'))) {
+    return el;
+  }
+  const closestGroup = el.closest ? el.closest('div[role="group"][data-id], [data-message-multiplat-item-id]') : null;
+  if (closestGroup && !closestGroup.closest('[role="navigation"]')) {
+    return closestGroup;
+  }
   const hasChips = (root) => {
     const nodes = root.querySelectorAll ? root.querySelectorAll('[aria-label], div.dIC9Jb') : [];
     for (const n of nodes) {
@@ -268,16 +275,16 @@ const __findMessageReactionScope = (el) => {
   };
   let best = el;
   let cur = el;
-  for (let depth = 0; depth < 6 && cur && cur !== document.body; depth++) {
+  for (let depth = 0; depth < 12 && cur && cur !== document.body; depth++) {
     if (cur.hasAttribute && (
-      cur.hasAttribute('data-group-id') ||
       cur.getAttribute('role') === 'main' ||
       cur.getAttribute('role') === 'navigation' ||
-      cur.getAttribute('role') === 'list'
+      cur.getAttribute('role') === 'list' ||
+      (cur.hasAttribute('data-group-id') && cur.getAttribute('role') !== 'main')
     )) {
       break;
     }
-    const msgIds = cur.querySelectorAll ? cur.querySelectorAll('[data-message-id]') : [];
+    const msgIds = cur.querySelectorAll ? cur.querySelectorAll('[data-message-id], div[role="group"][data-id]') : [];
     if (msgIds.length > 1) break;
     const tsNodes = cur.querySelectorAll ? cur.querySelectorAll('[data-created-timestamp]') : [];
     if (msgIds.length === 0 && tsNodes.length > 1) break;
@@ -354,9 +361,20 @@ const __extractReactionChipsWithNodes = (scope) => {
 };
 
 const __collectCandidateMessages = () => {
+  const scopeRoot = document.querySelector('[role="main"]') || document;
+  const groups = Array.from(
+    scopeRoot.querySelectorAll('div[role="group"][data-id], [data-message-multiplat-item-id]')
+  ).filter((el) => !el.closest('[role="navigation"]') && el.getAttribute('role') !== 'main');
+  if (groups.length) return groups;
+
   const allCandidates = Array.from(
-    document.querySelectorAll('c-wiz[data-topic-id], [data-message-id], [data-created-timestamp]')
-  ).filter((el) => !el.closest('[data-group-id]'));
+    scopeRoot.querySelectorAll('c-wiz[data-topic-id], [data-message-id], [data-created-timestamp]')
+  ).filter((el) => {
+    if (el.closest('[role="navigation"]')) return false;
+    const dg = el.closest('[data-group-id]');
+    if (dg && dg.getAttribute('role') !== 'main') return false;
+    return true;
+  });
   const filtered = allCandidates.filter((el) => {
     if (!el.hasAttribute('data-message-id') && el.querySelector('[data-message-id]')) {
       return false;
@@ -364,8 +382,8 @@ const __collectCandidateMessages = () => {
     return true;
   });
   if (filtered.length) return filtered;
-  return Array.from(document.querySelectorAll('[role="listitem"]')).filter(
-    (el) => !el.hasAttribute('data-group-id') && !el.closest('[data-group-id]') && !el.closest('[role="navigation"]')
+  return Array.from(scopeRoot.querySelectorAll('[role="listitem"]')).filter(
+    (el) => !el.hasAttribute('data-group-id') && !el.closest('[role="navigation"]')
   );
 };
 
@@ -379,7 +397,8 @@ const __findTargetMessageElement = (opts) => {
   // 1. Exact data-message-id / data-id match
   if (fullId || shortId) {
     for (const el of candidates) {
-      const mid = (el.getAttribute('data-message-id') || el.getAttribute('data-id') || '').trim();
+      const nestedMid = el.querySelector ? (el.querySelector('[data-message-id]')?.getAttribute('data-message-id') || '') : '';
+      const mid = (el.getAttribute('data-message-id') || el.getAttribute('data-id') || nestedMid || '').trim();
       if (!mid) continue;
       if (mid === fullId || (shortId && (mid === shortId || mid.endsWith('/' + shortId)))) {
         return { el, matchedBy: 'message_id', candidateCount: candidates.length };
@@ -433,17 +452,18 @@ EXTRACT_WEB_MESSAGES_JS = (
   const out = [];
   const seen = new Set();
   for (const el of nodes.slice(-Math.max(1, maxCount))) {
-    const mid = (el.getAttribute('data-message-id') || el.getAttribute('data-id') || '').trim();
+    const nestedMid = el.querySelector ? (el.querySelector('[data-message-id]')?.getAttribute('data-message-id') || '') : '';
+    const mid = (el.getAttribute('data-message-id') || el.getAttribute('data-id') || nestedMid || '').trim();
     const topicId = (
       el.getAttribute('data-topic-id')
       || el.closest('[data-topic-id]')?.getAttribute('data-topic-id')
       || ''
     ).trim();
+    const creatorNode = el.querySelector('[data-creator-name], [data-name], [jsname="e1i8lb"], [jsname="BPrWId"], span[translate="no"]');
     const creatorAttr = (
       el.getAttribute('data-creator-name')
       || el.getAttribute('data-name')
-      || (el.querySelector('[data-creator-name], [data-name]')?.getAttribute('data-creator-name'))
-      || (el.querySelector('[data-creator-name], [data-name]')?.getAttribute('data-name'))
+      || (creatorNode && (creatorNode.getAttribute('data-creator-name') || creatorNode.getAttribute('data-name') || creatorNode.innerText))
       || ''
     ).trim();
     const tsAttr = (
@@ -453,13 +473,19 @@ EXTRACT_WEB_MESSAGES_JS = (
       || (el.querySelector('[data-created-timestamp]')?.getAttribute('data-created-timestamp'))
       || ''
     ).trim();
+    const bodyEl = el.querySelector('[jsname="bgckF"]');
     const rawText = (el.innerText || '').trim();
-    if (!rawText) continue;
+    const cleanBody = bodyEl ? (bodyEl.innerText || '').trim() : '';
+    if (!rawText && !cleanBody) continue;
     const lines = rawText.split('\n').map(s => s.trim()).filter(Boolean);
-    if (!lines.length) continue;
-    let sender = creatorAttr || lines[0] || 'Unknown';
-    let bodyLines = creatorAttr ? lines.filter((ln, idx) => !(idx === 0 && ln === creatorAttr)) : lines.slice(1);
-    const body = (bodyLines.join('\n') || rawText).trim();
+    let sender = creatorAttr || (lines.length ? lines[0] : '') || 'Unknown';
+    let body = cleanBody;
+    if (!body) {
+      if (!lines.length) continue;
+      const bodyLines = creatorAttr ? lines.filter((ln, idx) => !(idx === 0 && ln === creatorAttr)) : lines.slice(1);
+      body = (bodyLines.join('\n') || rawText).trim();
+    }
+    if (!body) continue;
     const dedupKey = mid || (sender + '|' + tsAttr + '|' + body.slice(0, 120));
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
@@ -610,14 +636,21 @@ _FIND_PICKER_AND_SELECT_EMOJI_JS = (
   };
 
   const findPickerRoot = () => {
+    const tpmPickers = Array.from(document.querySelectorAll('div.tPmVof')).filter(d => {
+      if (!d.getBoundingClientRect) return false;
+      const r = d.getBoundingClientRect();
+      return r.width > 100 && r.height > 100;
+    });
+    if (tpmPickers.length) return tpmPickers[tpmPickers.length - 1];
+
     const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(d => {
       const aria = (d.getAttribute('aria-label') || '').trim();
-      if (/Audio Recording Dialog/i.test(aria)) return false;
+      if (/Audio Recording Dialog|^User list$/i.test(aria)) return false;
       return isVisible(d);
     });
     for (const d of dialogs) {
       const hasInput = Boolean(d.querySelector('input'));
-      const btnCount = d.querySelectorAll('button, [role="button"], [role="gridcell"], [role="option"]').length;
+      const btnCount = d.querySelectorAll('button, [role="button"], [role="menuitem"], [role="gridcell"], [role="option"]').length;
       if (hasInput || btnCount >= 3 || /emoji|reaction/i.test(d.getAttribute('aria-label') || '')) {
         return d;
       }
@@ -627,13 +660,17 @@ _FIND_PICKER_AND_SELECT_EMOJI_JS = (
     ).filter(p => {
       const a = (p.getAttribute('aria-label') || '').trim();
       if (/^Add reaction$/i.test(a) || /^Show people who reacted/i.test(a) || /\breaction\./i.test(a)) return false;
-      return isVisible(p) && p.querySelectorAll('button, [role="button"], [role="gridcell"], [role="option"], input').length >= 2;
+      return isVisible(p) && p.querySelectorAll('button, [role="button"], [role="menuitem"], [role="gridcell"], [role="option"], input').length >= 2;
     });
     if (namedPickers.length) return namedPickers[namedPickers.length - 1];
 
-    const searchInp = document.querySelector('input[aria-label*="Search" i], input[placeholder*="Search" i]');
-    if (searchInp && isVisible(searchInp)) {
-      const parentDlg = searchInp.closest('[role="dialog"], [role="menu"], [role="listbox"], div');
+    const searchInp = Array.from(document.querySelectorAll('input[aria-label*="Search" i], input[placeholder*="Search" i]')).find(i => {
+      const a = (i.getAttribute('aria-label') || i.getAttribute('placeholder') || '').trim();
+      if (/^Search chat$/i.test(a)) return false;
+      return isVisible(i);
+    });
+    if (searchInp) {
+      const parentDlg = searchInp.closest('div.tPmVof, [role="dialog"], [role="menu"], [role="listbox"], div');
       if (parentDlg) return parentDlg;
     }
     return null;
@@ -650,8 +687,17 @@ _FIND_PICKER_AND_SELECT_EMOJI_JS = (
     : [];
 
   const findEmojiButton = (root, allowNameFallback) => {
-    const items = Array.from(root.querySelectorAll('button, [role="button"], [role="gridcell"], [role="option"]'))
-      .filter(b => isVisible(b));
+    const searchMenu = root.querySelector('[aria-label="Emoji search results"]');
+    const searchRoot = (searchMenu && isVisible(searchMenu)) ? searchMenu : root;
+    const rawItems = Array.from(
+      searchRoot.querySelectorAll('button[role="menuitem"], [data-emoji], button, [role="button"], [role="gridcell"], [role="option"]')
+    ).filter(b => {
+      if (b.getAttribute('role') === 'tab') return false;
+      const aria = (b.getAttribute('aria-label') || '').trim();
+      if (/^Scroll to /i.test(aria) || /^Browse emoji/i.test(aria)) return false;
+      return isVisible(b);
+    });
+    const items = rawItems;
 
     for (const b of items) {
       const aria = (b.getAttribute('aria-label') || '').trim();
@@ -667,7 +713,10 @@ _FIND_PICKER_AND_SELECT_EMOJI_JS = (
         __stripVs16(aria) === targetCanon ||
         (aria && __stripVs16(aria).includes(targetCanon))
       )) {
-        return { btn: b, emoji: imgAlt || dataEmoji || txt || aria };
+        const clickNode = b.matches('button, [role="menuitem"], [role="button"]')
+          ? b
+          : (b.querySelector('button, [role="menuitem"], [role="button"]') || b);
+        return { btn: clickNode, emoji: imgAlt || dataEmoji || txt || aria };
       }
     }
 
@@ -682,7 +731,10 @@ _FIND_PICKER_AND_SELECT_EMOJI_JS = (
             const imgAlt = ((img && (img.getAttribute('alt') || img.getAttribute('aria-label'))) || '').trim();
             const dataEmoji = (b.getAttribute('data-emoji') || '').trim();
             const txt = (b.innerText || b.textContent || '').trim();
-            return { btn: b, emoji: imgAlt || dataEmoji || txt || aria };
+            const clickNode = b.matches('button, [role="menuitem"], [role="button"]')
+              ? b
+              : (b.querySelector('button, [role="menuitem"], [role="button"]') || b);
+            return { btn: clickNode, emoji: imgAlt || dataEmoji || txt || aria };
           }
         }
       }
@@ -706,10 +758,10 @@ _FIND_PICKER_AND_SELECT_EMOJI_JS = (
 
   // Phase 2: type search term if provided and input exists
   const searchQuery = String((opts && opts.search_query) || '').trim();
-  const searchInput = picker.querySelector('input[aria-label*="Search" i], input[placeholder*="Search" i], input[type="search"], input[type="text"]')
-    || document.querySelector('input[aria-label*="Search" i], input[placeholder*="Search" i]');
+  const searchInput = picker.querySelector('input[aria-label*="Search" i], input[placeholder*="Search" i], input[type="search"], input[type="text"]');
+  const inputCoords = searchInput ? __elementCenterCoords(searchInput) : null;
 
-  if (searchQuery && searchInput) {
+  if (searchQuery && searchInput && opts && opts.js_fill_search) {
     searchInput.focus();
     const prevVal = String(searchInput.value || '');
     if (prevVal !== searchQuery) {
@@ -732,6 +784,7 @@ _FIND_PICKER_AND_SELECT_EMOJI_JS = (
       selected: false,
       searched: true,
       searchQuery,
+      inputCoords,
     };
   }
 
@@ -740,6 +793,7 @@ _FIND_PICKER_AND_SELECT_EMOJI_JS = (
     selected: false,
     searched: false,
     hasInput: Boolean(searchInput),
+    inputCoords,
   };
 }"""
 )
@@ -911,6 +965,44 @@ def list_reactions_on_page(
     }
 
 
+def _bring_tab_to_front_if_cdp(page: Any) -> bool:
+    """Bring Chrome tab to foreground so Google Chat's virtualized emoji picker renders."""
+    if not (hasattr(page, "client") and hasattr(page, "tab_id")):
+        return False
+    try:
+        page.client.dispatch(
+            "cdp.command",
+            {"tabId": page.tab_id, "method": "Page.bringToFront", "params": {}},
+            timeout=5.0,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _type_picker_search(page: Any, input_coords: dict[str, Any] | None, term: str) -> bool:
+    """Focus and type a query into Google Chat's emoji search box via CDP Input.insertText."""
+    if not input_coords or not (hasattr(page, "client") and hasattr(page, "tab_id")):
+        return False
+    try:
+        _dispatch_cdp_mouse_click(page, input_coords)
+        page.evaluate(
+            """() => {
+              const box = Array.from(document.querySelectorAll('div.tPmVof')).find(d => d.getBoundingClientRect().width > 100);
+              const inp = box ? box.querySelector('input[aria-label*="Search" i], input[placeholder*="Search" i]') : null;
+              if (inp) { inp.focus(); inp.value = ''; }
+            }"""
+        )
+        page.client.dispatch(
+            "cdp.command",
+            {"tabId": page.tab_id, "method": "Input.insertText", "params": {"text": term}},
+            timeout=5.0,
+        )
+        return True
+    except Exception:
+        return False
+
+
 def add_reaction_on_page(
     page: Any,
     emoji: str,
@@ -988,10 +1080,11 @@ def add_reaction_on_page(
     picker_opened = False
     selected_emoji = ""
     clicked_btn_coords: dict[str, Any] | None = None
+    picker_input_coords: dict[str, Any] | None = None
     search_terms = list(emoji_info["search_terms"]) or [emoji_info["raw"]]
 
     # First quick check without search (handles quick reaction strip & pre-loaded emojis)
-    for wait_attempt in range(4):
+    for wait_attempt in range(5):
         page.wait_for_timeout(250)
         res_direct = _eval_js_maybe_gesture(
             page,
@@ -1005,11 +1098,15 @@ def add_reaction_on_page(
         ) or {}
         if isinstance(res_direct, dict) and res_direct.get("pickerOpen"):
             picker_opened = True
+            picker_input_coords = res_direct.get("inputCoords") or picker_input_coords
             if res_direct.get("selected"):
                 selected_emoji = str(res_direct.get("emoji") or emoji_info["emoji"])
                 clicked_btn_coords = res_direct.get("coords")
             break
         if wait_attempt == 1:
+            if _bring_tab_to_front_if_cdp(page):
+                page.wait_for_timeout(200)
+            _eval_js_maybe_gesture(page, _HOVER_AND_OPEN_PICKER_JS, open_opts, use_gesture=True)
             _dispatch_cdp_mouse_click(page, step1.get("coords"))
 
     if not picker_opened:
@@ -1018,18 +1115,21 @@ def add_reaction_on_page(
     # Search inside the picker if direct selection did not find the emoji
     if not selected_emoji:
         for term in search_terms:
-            _eval_js_maybe_gesture(
-                page,
-                _FIND_PICKER_AND_SELECT_EMOJI_JS,
-                {
-                    "canonical": emoji_info["canonical"],
-                    "search_terms": search_terms,
-                    "search_query": term,
-                    "allow_name_fallback": True,
-                },
-                use_gesture=True,
-            )
-            page.wait_for_timeout(400)
+            typed_cdp = _type_picker_search(page, picker_input_coords, term)
+            if not typed_cdp:
+                _eval_js_maybe_gesture(
+                    page,
+                    _FIND_PICKER_AND_SELECT_EMOJI_JS,
+                    {
+                        "canonical": emoji_info["canonical"],
+                        "search_terms": search_terms,
+                        "search_query": term,
+                        "js_fill_search": True,
+                        "allow_name_fallback": True,
+                    },
+                    use_gesture=True,
+                )
+            page.wait_for_timeout(500)
             pick_res = _eval_js_maybe_gesture(
                 page,
                 _FIND_PICKER_AND_SELECT_EMOJI_JS,
