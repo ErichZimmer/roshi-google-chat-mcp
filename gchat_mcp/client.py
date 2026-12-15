@@ -40,6 +40,7 @@ from .auth import (
     resolve_account_hint,
 )
 from .browser_bridge import LiveBrowserUnavailableError, PersistentCDPBridge
+from .mentions_web import compose_message_with_native_mentions
 from .policy import PrivacyPolicy
 from .reactions_web import (
     EXTRACT_WEB_MESSAGES_JS,
@@ -2393,7 +2394,7 @@ class GoogleChatClient:
             if handled:
                 return dict(proxied or {})
 
-        def _op(context: Any, page: Any, transport: str) -> tuple[str, str, str, bool, int]:
+        def _op(context: Any, page: Any, transport: str) -> tuple[str, str, str, bool, int, list[dict[str, Any]]]:
             from_live = transport in ("twin_bridge", "live_browser_cdp")
             self._ensure_chat_loaded(context, page, profile, from_live_browser=from_live)
             resolved_id, web_gid, sp_type, resolved_name = self._resolve_live_space_target(
@@ -2443,28 +2444,47 @@ class GoogleChatClient:
             compose_cleared = False
             remaining_len = -1
             btn_coords: tuple[int, int] | None = None
+            mentions_used: list[dict[str, Any]] = []
 
-            try:
-                pasted = page.evaluate(
-                    build_clipboard_paste_js(),
-                    {"slug": slug, "text": text},
-                )
-                if isinstance(pasted, dict) and pasted.get("reason") == "wrong_space_url":
-                    raise RuntimeError(
-                        f"Refusing to send: active tab URL {pasted.get('url')!r} does not match target space {resolved_id!r}."
+            if "@" in text:
+                try:
+                    m_res = compose_message_with_native_mentions(page, text, slug=slug)
+                    if isinstance(m_res, dict) and m_res.get("used_native_mentions") and int(m_res.get("len") or 0) > 0:
+                        mentions_used = list(m_res.get("mentions") or [])
+                        send_method = "native_mentions"
+                        clicked, btn_coords = _wait_and_click_send_button()
+                        if not clicked:
+                            page.keyboard.press("Enter")
+                        sent_via_paste = True
+                        compose_cleared, remaining_len = poll_compose_cleared(page, attempts=5, interval_ms=500)
+                except RuntimeError:
+                    raise
+                except Exception:
+                    mentions_used = []
+                    sent_via_paste = False
+
+            if not sent_via_paste:
+                try:
+                    pasted = page.evaluate(
+                        build_clipboard_paste_js(),
+                        {"slug": slug, "text": text},
                     )
-                if isinstance(pasted, dict) and pasted.get("ok") and int(pasted.get("len") or 0) > 0:
-                    clicked, btn_coords = _wait_and_click_send_button()
-                    if not clicked:
-                        page.keyboard.press("Enter")
-                    sent_via_paste = True
-                    compose_cleared, remaining_len = poll_compose_cleared(page, attempts=5, interval_ms=500)
-            except RuntimeError:
-                raise
-            except Exception:
-                sent_via_paste = False
+                    if isinstance(pasted, dict) and pasted.get("reason") == "wrong_space_url":
+                        raise RuntimeError(
+                            f"Refusing to send: active tab URL {pasted.get('url')!r} does not match target space {resolved_id!r}."
+                        )
+                    if isinstance(pasted, dict) and pasted.get("ok") and int(pasted.get("len") or 0) > 0:
+                        clicked, btn_coords = _wait_and_click_send_button()
+                        if not clicked:
+                            page.keyboard.press("Enter")
+                        sent_via_paste = True
+                        compose_cleared, remaining_len = poll_compose_cleared(page, attempts=5, interval_ms=500)
+                except RuntimeError:
+                    raise
+                except Exception:
+                    sent_via_paste = False
 
-            # Stage 1 retry: if paste populated compose but Wiz ignored synthetic click/Enter,
+            # Stage 1 retry: if compose populated but Wiz ignored synthetic click/Enter,
             # use trusted CDP userGesture click / CDP mouse click / trusted CDP Enter.
             if sent_via_paste and not compose_cleared:
                 try:
@@ -2474,7 +2494,7 @@ class GoogleChatClient:
                     else:
                         compose_cleared, remaining_len = poll_compose_cleared(page, attempts=4, interval_ms=500)
                     if compose_cleared:
-                        send_method = "clipboard_paste+trusted_cdp"
+                        send_method = f"{send_method}+trusted_cdp"
                 except Exception:
                     pass
 
@@ -2524,9 +2544,9 @@ class GoogleChatClient:
                         pass
 
             self._persist_context_cookies(context, profile)
-            return resolved_id, resolved_name, send_method, compose_cleared, remaining_len
+            return resolved_id, resolved_name, send_method, compose_cleared, remaining_len, mentions_used
 
-        resolved_id, space_name, send_method, compose_cleared, remaining_len = self._run_web_page(
+        resolved_id, space_name, send_method, compose_cleared, remaining_len, mentions_used = self._run_web_page(
             profile,
             _op,
             status_text=f"Sending to {space_id}…",
@@ -2557,7 +2577,7 @@ class GoogleChatClient:
             "last_update_time": "",
             "text": text,
             "formatted_text": text,
-            "mentions": [],
+            "mentions": mentions_used,
             "reactions": [],
             "attachments": [],
             "cards": [],

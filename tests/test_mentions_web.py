@@ -1,0 +1,222 @@
+"""Unit tests for v0.3.8 native Google Chat Web interactive @mention chips."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import pytest
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+
+from gchat_mcp import auth, mentions_web, policy, vault  # noqa: E402
+from gchat_mcp.client import GoogleChatClient  # noqa: E402
+
+SAMPLE_MEMBERS = [
+    {"email": "Everyone in this space", "name": "all", "announcement": "all, Everyone in this space", "text": "all Everyone in this space"},
+    {"email": "jzsrowan@gmail.com", "name": "JZ's Rowan", "announcement": "JZ's Rowan, jzsrowan@gmail.com", "text": "JZ's Rowan jzsrowan@gmail.com"},
+    {"email": "roshiskestrel@gmail.com", "name": "Roshi's Kestrel", "announcement": "Roshi's Kestrel, roshiskestrel@gmail.com", "text": "Roshi's Kestrel roshiskestrel@gmail.com"},
+    {"email": "FlashEvangelist@gmail.com", "name": "__", "announcement": "__, FlashEvangelist@gmail.com", "text": "__ FlashEvangelist@gmail.com"},
+]
+
+
+def test_extract_candidate_mentions_ignores_emails_and_code_spans() -> None:
+    msg = (
+        "Email roshiskit@gmail.com or skip `@Rowan` and ```@Kestrel```.\n"
+        "Ping @Rowan, @[Roshi's Kestrel] and @Roshi!"
+    )
+    cands = mentions_web.extract_candidate_mentions(msg)
+    queries = [c["query"] for c in cands]
+    assert "Rowan" in queries
+    assert "Roshi's Kestrel" in queries
+    assert "Roshi" in queries
+    assert all("gmail.com" not in q for q in queries)
+    assert len(cands) == 3
+
+
+def test_resolve_mention_segments_longest_prefix_aliases_and_non_members() -> None:
+    msg = "Hey @Roshi and @JZ's Rowan! Check `@PreCrisis` or @PreCrisis and @Rowan's idea, plus @Roshi's Kestrel."
+    segs, mentions = mentions_web.resolve_mention_segments(msg, SAMPLE_MEMBERS)
+
+    emails = [m["email"] for m in mentions]
+    assert emails == [
+        "FlashEvangelist@gmail.com",
+        "jzsrowan@gmail.com",
+        "jzsrowan@gmail.com",
+        "roshiskestrel@gmail.com",
+    ]
+    # Plain non-member @PreCrisis stays coalesced in plain text
+    plain_joined = "".join(s["text"] for s in segs if s["kind"] == "text")
+    assert "@PreCrisis" in plain_joined
+    assert "'s idea" in plain_joined
+    assert [s["raw"] for s in segs if s["kind"] == "mention"] == [
+        "@Roshi",
+        "@JZ's Rowan",
+        "@Rowan",
+        "@Roshi's Kestrel",
+    ]
+
+
+def test_resolve_mention_segments_requires_explicit_all_or_everyone() -> None:
+    _segs1, m1 = mentions_web.resolve_mention_segments("Nothing for @nobody here", SAMPLE_MEMBERS)
+    assert m1 == []
+    _segs2, m2 = mentions_web.resolve_mention_segments("Heads up @all!", SAMPLE_MEMBERS)
+    assert len(m2) == 1
+    assert m2[0]["email"] == "Everyone in this space"
+
+
+def test_compose_message_with_native_mentions_inserts_chips_and_shifts_newlines() -> None:
+    events: list[tuple[str, Any]] = []
+    state = {"popup_open": False, "chips": 0, "buf": ""}
+
+    class _FakeCDPClient:
+        def dispatch(self, action: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            assert action == "cdp.command"
+            method = params.get("method")
+            p = params.get("params") or {}
+            if method == "Page.bringToFront":
+                events.append(("front", None))
+            elif method == "Input.dispatchMouseEvent":
+                if p.get("type") == "mouseReleased":
+                    events.append(("click", (p["x"], p["y"])))
+                    if state["popup_open"] and p["y"] == 280:
+                        state["chips"] += 1
+                        state["popup_open"] = False
+                        state["buf"] = state["buf"].rstrip("@") + "[CHIP]"
+            elif method == "Input.dispatchKeyEvent":
+                if p.get("type") == "char" and p.get("text") == "@":
+                    events.append(("at", None))
+                    state["popup_open"] = True
+                    state["buf"] += "@"
+                elif p.get("type") == "rawKeyDown" and p.get("key") == "Enter":
+                    events.append(("shift_enter", p.get("modifiers")))
+                    state["buf"] += "\n"
+            elif method == "Input.insertText":
+                events.append(("insert", p["text"]))
+                state["buf"] += p["text"]
+            return {"result": {}}
+
+    class _FakePage:
+        url = "https://chat.google.com/u/0/app/chat/AAQAQYEuMFM"
+        tab_id = 88
+
+        def __init__(self) -> None:
+            self.client = _FakeCDPClient()
+            self.keyboard = mock.MagicMock()
+
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+        def evaluate(self, script: str, arg: Any = None) -> Any:
+            if "location.href" in script and "selectAll" in script:
+                state["buf"] = ""
+                state["chips"] = 0
+                state["popup_open"] = False
+                return {"ok": True, "x": 320, "y": 500}
+            if 'aria-label="Search menu"' in script and "members:" in script:
+                return {"open": state["popup_open"], "members": SAMPLE_MEMBERS}
+            if "scrollIntoView" in script and isinstance(arg, dict):
+                return {"x": 420, "y": 280, "email": arg.get("email", "")}
+            if "querySelectorAll('span.fWwrkf" in script:
+                return {"count": state["chips"], "len": len(state["buf"])}
+            return None
+
+    page = _FakePage()
+    res = mentions_web.compose_message_with_native_mentions(
+        page,
+        "Hi @Rowan and @Kestrel!\nLine 2 here.",
+        slug="AAQAQYEuMFM",
+    )
+
+    assert res["used_native_mentions"] is True
+    assert res["chip_count"] == 2
+    assert [m["email"] for m in res["mentions"]] == ["jzsrowan@gmail.com", "roshiskestrel@gmail.com"]
+    assert ("shift_enter", 8) in events
+    # Leading ordinary space after each chip was trimmed so there are no double spaces
+    assert ("insert", "and ") in events
+    assert ("insert", "Line 2 here.") in events
+
+
+def test_web_send_message_once_populates_mentions_when_native_used(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    vault_dir = tmp_path / "vault"
+    store = auth.AccountStore(state_dir=state_dir)
+    pol = policy.PrivacyPolicy(path=state_dir / "privacy_policy.json")
+    chat_vault = vault.ChatVault(vault_dir=vault_dir, policy=pol)
+
+    prof = store.upsert_account(
+        auth.AccountProfile(
+            alias="kit_web",
+            mode="web",
+            email="roshiskit@gmail.com",
+            extra={"auth_source": "twin_bridge", "browser": "chrome"},
+        ),
+        make_default=True,
+    )
+    chat_vault.upsert_space(
+        "kit_web",
+        {
+            "space_id": "spaces/AAQAQYEuMFM",
+            "display_name": "Family",
+            "space_type": "SPACE",
+            "web_group_id": "space/AAQAQYEuMFM",
+        },
+        account_email="roshiskit@gmail.com",
+    )
+
+    class _MockPage:
+        url = "https://chat.google.com/u/0/app/chat/AAQAQYEuMFM"
+        tab_id = 91
+        _debugger_attached = False
+
+        def __init__(self) -> None:
+            self.client = mock.MagicMock()
+            self.keyboard = mock.MagicMock()
+
+        def locator(self, _sel: str) -> Any:
+            m = mock.MagicMock()
+            m.first.count.return_value = 0
+            return m
+
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+        def evaluate(self, script: str, _arg: Any = None) -> Any:
+            if "location.href" in script and "ClipboardEvent" not in script:
+                return self.url
+            if "Send message" in script:
+                return {"found": True, "clicked": True, "wasDisabled": False, "x": 800, "y": 600}
+            if "cleared" in script:
+                return {"found": True, "cleared": True, "len": 0}
+            return None
+
+    fake_page = _MockPage()
+    fake_ctx = mock.MagicMock()
+    fake_ctx.cookies.return_value = [{"name": "SAPISID", "value": "tok", "domain": ".google.com", "path": "/"}]
+    mock_bridge = mock.MagicMock()
+    mock_bridge.run_on_live_tab.side_effect = lambda _b, cb, **_kw: cb(fake_ctx, fake_page, "twin_bridge")
+
+    client = GoogleChatClient(
+        store=store,
+        policy=pol,
+        vault=chat_vault,
+        cdp_bridge=mock_bridge,
+        allow_daemon_proxy=False,
+    )
+
+    fake_compose = {
+        "used_native_mentions": True,
+        "len": 20,
+        "chip_count": 1,
+        "mentions": [{"raw": "@Rowan", "display_name": "JZ's Rowan", "email": "jzsrowan@gmail.com"}],
+    }
+    with mock.patch("gchat_mcp.client.compose_message_with_native_mentions", return_value=fake_compose):
+        out = client._web_send_message_once(prof, "spaces/AAQAQYEuMFM", "Hi @Rowan!")
+
+    assert out["status"] == "sent_via_web"
+    assert out["send_method"] == "native_mentions"
+    assert out["message"]["mentions"] == fake_compose["mentions"]
