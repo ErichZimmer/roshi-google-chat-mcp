@@ -113,7 +113,8 @@ def synthesize_speech_for_voice_message(
 
     if not isinstance(data, dict):
         raise RuntimeError("Unexpected non-JSON-object response from Roshi Speech `/generate`.")
-    out_path_raw = str(data.get("path") or data.get("output_path") or "").strip()
+    file_info = data.get("file") if isinstance(data.get("file"), dict) else {}
+    out_path_raw = str(data.get("path") or data.get("output_path") or file_info.get("path") or "").strip()
     if not out_path_raw:
         raise RuntimeError(f"Roshi Speech `/generate` did not return an audio file path: {data!r}")
     out_path = Path(out_path_raw)
@@ -122,8 +123,8 @@ def synthesize_speech_for_voice_message(
 
     return {
         "audio_path": str(out_path),
-        "duration_seconds": float(data.get("duration_seconds") or 0.0),
-        "size_bytes": int(data.get("size_bytes") or out_path.stat().st_size),
+        "duration_seconds": float(data.get("duration_seconds") or file_info.get("duration_seconds") or 0.0),
+        "size_bytes": int(data.get("size_bytes") or file_info.get("size_bytes") or out_path.stat().st_size),
         "engine": str(data.get("engine") or ""),
         "voice_profile": voice_profile or str(data.get("voice_profile") or ""),
     }

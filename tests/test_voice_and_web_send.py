@@ -427,6 +427,41 @@ def test_send_voice_message_dry_run_policy_and_speech_synthesis(tmp_path: Path) 
         assert captured_req["body"]["voice_profile"] == "studio-voice"
         mock_web_send.assert_called_once()
 
+    # 5. Live roshi-speech-mcp /generate nests path, duration_seconds, and size_bytes inside data["file"]
+    nested_mp3 = tmp_path / "nested.mp3"
+    nested_mp3.write_bytes(b"ID3" + (b"\x02" * 640))
+
+    class _NestedResp:
+        def __enter__(self) -> "_NestedResp":
+            return self
+        def __exit__(self, *_a: Any) -> None:
+            pass
+        def read(self) -> bytes:
+            return json.dumps({
+                "status": "ok",
+                "engine": "kokoro",
+                "file": {
+                    "path": str(nested_mp3),
+                    "duration_seconds": 12.8,
+                    "size_bytes": nested_mp3.stat().st_size,
+                },
+            }).encode("utf-8")
+
+    class _NestedOpener:
+        def open(self, req: Any, timeout: float = 0) -> _NestedResp:
+            return _NestedResp()
+
+    with mock.patch.object(voice_web, "_loopback_opener", return_value=_NestedOpener()):
+        synth = voice_web.synthesize_speech_for_voice_message(
+            "Hello from live nested Speech JSON",
+            voice_profile="kestrel",
+        )
+        assert synth["audio_path"] == str(nested_mp3)
+        assert synth["duration_seconds"] == pytest.approx(12.8)
+        assert synth["size_bytes"] == nested_mp3.stat().st_size
+        assert synth["engine"] == "kokoro"
+        assert synth["voice_profile"] == "kestrel"
+
 
 # ----------------------------------------------------------------------
 # 4. Wiz ClipboardEvent('paste') Send & space_id URL Guard
