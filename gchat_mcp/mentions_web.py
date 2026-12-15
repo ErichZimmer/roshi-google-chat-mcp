@@ -1,9 +1,13 @@
 """Native Google Chat Web interactive @mention chip helpers for mode='web'.
 
-When sending messages containing `@Name` / `@[Display Name]` / `@all`, Google Chat Web
+When sending messages containing `@Name` / `@Display Name` / `@all`, Google Chat Web
 requires real keyboard `@` input + clicking an item in `ul[role="listbox"][aria-label="Search menu"]`
 so Wiz builds `<span class="fWwrkf" data-user-email="...">` mention chips rather than
 clipboard-pasted plain `@Name` text.
+
+ALWAYS write mentions as plain `@Name` / `@Display Name` / `@all` (e.g. `@Roshi`, `@E`,
+`@Kestrel`, `@Rowan`, `@E's Lanternweft`, `@all`) — NEVER wrap names in square brackets
+like `@[Name]`.
 """
 
 from __future__ import annotations
@@ -35,6 +39,28 @@ def _mask_code_spans(text: str) -> str:
             if chars[i] != "\n":
                 chars[i] = " "
     return "".join(chars)
+
+
+_BRACKETED_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._+-])@\[([^\n\]]+)\]")
+
+
+def strip_mention_brackets(text: str) -> str:
+    """Strip accidental `@[Name]` square brackets -> `@Name` outside code spans."""
+    if not text or "@[" not in text:
+        return text
+    masked = _mask_code_spans(text)
+    matches = list(_BRACKETED_MENTION_RE.finditer(masked))
+    if not matches:
+        return text
+    out: list[str] = []
+    cursor = 0
+    for m in matches:
+        inner = text[m.start(1) : m.end(1)].strip()
+        out.append(text[cursor : m.start()])
+        out.append(f"@{inner}" if inner else text[m.start() : m.end()])
+        cursor = m.end()
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def extract_candidate_mentions(text: str) -> list[dict[str, Any]]:
@@ -423,8 +449,59 @@ _COUNT_CHIPS_JS = """() => {
 }"""
 
 
-def probe_space_mention_members(page: Any, *, slug: str = "") -> list[dict[str, str]]:
-    """Open Google Chat's `@` autocomplete popup briefly to enumerate people in the active space."""
+def _merge_members(target: list[dict[str, str]], new_items: list[dict[str, str]]) -> None:
+    seen: set[tuple[str, str, str]] = {
+        (
+            str(m.get("email") or "").strip().lower(),
+            str(m.get("name") or "").strip().lower(),
+            str(m.get("announcement") or "").strip().lower(),
+        )
+        for m in target
+    }
+    for m in new_items:
+        key = (
+            str(m.get("email") or "").strip().lower(),
+            str(m.get("name") or "").strip().lower(),
+            str(m.get("announcement") or "").strip().lower(),
+        )
+        if key not in seen:
+            seen.add(key)
+            target.append(m)
+
+
+def _read_menu_after_at(page: Any, filter_query: str = "") -> list[dict[str, str]]:
+    _cdp_press_at(page)
+    if filter_query:
+        page.wait_for_timeout(120)
+        _cdp_insert_text(page, filter_query)
+
+    members: list[dict[str, str]] = []
+    for _ in range(8):
+        page.wait_for_timeout(180)
+        menu = page.evaluate(_READ_SEARCH_MENU_JS) or {}
+        if isinstance(menu, dict) and menu.get("open") and menu.get("members"):
+            members = list(menu["members"])
+            break
+
+    try:
+        page.keyboard.press("Escape")
+    except Exception:
+        pass
+    page.wait_for_timeout(80)
+    return members
+
+
+def probe_space_mention_members(
+    page: Any,
+    *,
+    slug: str = "",
+    filter_queries: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Open Google Chat's `@` autocomplete popup briefly to enumerate people in the active space.
+
+    When `filter_queries` are given, also probes filtered `@<query>` dropdown pages because
+    Google Chat's unfiltered `@` list truncates larger spaces to the first few members.
+    """
     if not (hasattr(page, "client") and hasattr(page, "tab_id")):
         return []
     _bring_tab_to_front(page)
@@ -440,21 +517,21 @@ def probe_space_mention_members(page: Any, *, slug: str = "") -> list[dict[str, 
 
     _cdp_click(page, int(box_info["x"]), int(box_info["y"]))
     page.wait_for_timeout(100)
-    _cdp_press_at(page)
+    members = _read_menu_after_at(page)
 
-    members: list[dict[str, str]] = []
-    for _ in range(8):
-        page.wait_for_timeout(180)
-        menu = page.evaluate(_READ_SEARCH_MENU_JS) or {}
-        if isinstance(menu, dict) and menu.get("open") and menu.get("members"):
-            members = list(menu["members"])
-            break
+    if filter_queries:
+        seen_q: set[str] = set()
+        for fq in filter_queries:
+            q_clean = re.sub(r"\s+", " ", (fq or "").strip())
+            q_key = q_clean.lower()
+            if not q_clean or q_key in seen_q:
+                continue
+            seen_q.add(q_key)
+            page.evaluate(_FOCUS_AND_CLEAR_COMPOSE_JS, slug)
+            _cdp_click(page, int(box_info["x"]), int(box_info["y"]))
+            page.wait_for_timeout(80)
+            _merge_members(members, _read_menu_after_at(page, filter_query=q_clean))
 
-    try:
-        page.keyboard.press("Escape")
-    except Exception:
-        pass
-    page.wait_for_timeout(80)
     page.evaluate(_FOCUS_AND_CLEAR_COMPOSE_JS, slug)
     return members
 
@@ -517,16 +594,46 @@ def compose_message_with_native_mentions(
     slug: str = "",
 ) -> dict[str, Any]:
     """Compose `text` in Google Chat Web using real `@mention` chips when candidates match space members."""
-    if not extract_candidate_mentions(text):
+    candidates = extract_candidate_mentions(text)
+    if not candidates:
         return {"used_native_mentions": False, "mentions": []}
 
     members = probe_space_mention_members(page, slug=slug)
-    if not members:
+    segments, resolved_mentions = resolve_mention_segments(text, members)
+
+    # Google Chat's unfiltered `@` list only shows the first ~4 people in larger spaces.
+    # For any unresolved `@candidate`, probe `@<first_token>` directly so `@E`, `@Rowan`, etc. resolve!
+    resolved_starts = {
+        int(c["start"])
+        for c in candidates
+        if any(str(c["raw"]).startswith(str(r["raw"])) for r in resolved_mentions)
+    }
+    unresolved_filters: list[str] = []
+    for cand in candidates:
+        if int(cand["start"]) in resolved_starts:
+            continue
+        q = str(cand.get("query") or "").strip()
+        if not q:
+            continue
+        first_tok = q.split()[0].rstrip(".,;:!?")
+        if first_tok and first_tok.lower() not in ("all", "everyone"):
+            unresolved_filters.append(first_tok)
+            if first_tok.lower().endswith(("'s", "\u2019s")) and len(first_tok) > 2:
+                unresolved_filters.append(first_tok[:-2])
+
+    if unresolved_filters:
+        filtered_members = probe_space_mention_members(page, slug=slug, filter_queries=unresolved_filters)
+        if filtered_members:
+            _merge_members(members, filtered_members)
+            segments, resolved_mentions = resolve_mention_segments(text, members)
+
+    if not members or not resolved_mentions:
         return {"used_native_mentions": False, "mentions": []}
 
-    segments, resolved_mentions = resolve_mention_segments(text, members)
-    if not resolved_mentions:
-        return {"used_native_mentions": False, "mentions": []}
+    # Strip accidental brackets from any unresolved `@[Name]` plain-text segments so raw `@[E]` never pastes literally.
+    for seg in segments:
+        if seg.get("kind") == "text":
+            seg["text"] = strip_mention_brackets(str(seg.get("text") or ""))
 
     box_info = page.evaluate(_FOCUS_AND_CLEAR_COMPOSE_JS, slug) or {}
     if not isinstance(box_info, dict) or not box_info.get("ok"):

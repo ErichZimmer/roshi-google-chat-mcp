@@ -1038,6 +1038,10 @@ def resume_export(
     description=(
         "Send a text message, thread reply, local file attachments, or an optional native inline voice "
         "message (`voice_message=True`) to a Google Chat space. "
+        "In mode='web', plain `@Name` / `@Display Name` / `@all` tokens outside code spans "
+        "(e.g., `@Roshi`, `@E`, `@Kestrel`, `@Rowan`, `@all`) automatically resolve into real clickable "
+        "Google Chat `@mention` chips — NEVER wrap mentions in square brackets (`@[Name]` fails to tag "
+        "and leaves literal brackets). "
         "Defaults to dry_run=True for safe preview; always confirm with the user before dry_run=False."
     ),
     annotations=ToolAnnotations(

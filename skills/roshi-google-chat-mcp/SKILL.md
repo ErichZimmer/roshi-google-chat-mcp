@@ -47,7 +47,7 @@ The **Buddha of Automated Communication** for **Google Chat** — connects Antig
 ## 4. Sending, Interactive Cards v2, Reactions & Scheduled Outbox
 
 - **Safeguarded sends (`dry_run=True` default)**:
-  - `send_message(space, text, thread_name=..., thread_key=..., attachments=[...], voice_message=False, voice_profile=..., dry_run=True)` — web mode uses verified Wiz `ClipboardEvent('paste')` with `space_id` URL guards and compose-clear verification.
+  - `send_message(space, text, thread_name=..., thread_key=..., attachments=[...], voice_message=False, voice_profile=..., dry_run=True)` — web mode uses verified Wiz `ClipboardEvent('paste')` with `space_id` URL guards, compose-clear verification, and native `@mention` chips (`send_method="native_mentions"`). **Tagging rule**: always write plain `@Name` / `@Display Name` / `@all` (e.g., `@Roshi`, `@E`, `@Kestrel`, `@Rowan`, `@all`) — **never** wrap names in brackets (`@[E]` or `@[Name]` is wrong and breaks tags).
   - `send_voice_message(space, audio_path=...|text=..., voice_profile=..., account=..., dry_run=True)` — sends native inline Google Chat voice messages in web mode (from a local audio file or auto-synthesized via `roshi-speech-mcp` at `https://roshi.speech.local/`), using chunked base64 staging under Chrome Native Messaging's 1 MB cap and 1ms mic-enumeration priming (zero room audio captured).
   - `send_card_message(title, space=...|webhook=..., subtitle=..., body_text=..., key_values=[...], buttons=[...], dry_run=True)`
   - `send_webhook_message(webhook, text, thread_key=..., dry_run=True)`

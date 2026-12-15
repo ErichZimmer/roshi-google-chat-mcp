@@ -40,7 +40,7 @@ from .auth import (
     resolve_account_hint,
 )
 from .browser_bridge import LiveBrowserUnavailableError, PersistentCDPBridge
-from .mentions_web import compose_message_with_native_mentions
+from .mentions_web import compose_message_with_native_mentions, strip_mention_brackets
 from .policy import PrivacyPolicy
 from .reactions_web import (
     EXTRACT_WEB_MESSAGES_JS,
@@ -2463,11 +2463,13 @@ class GoogleChatClient:
                     mentions_used = []
                     sent_via_paste = False
 
+            plain_text = strip_mention_brackets(text) if text else text
+
             if not sent_via_paste:
                 try:
                     pasted = page.evaluate(
                         build_clipboard_paste_js(),
-                        {"slug": slug, "text": text},
+                        {"slug": slug, "text": plain_text},
                     )
                     if isinstance(pasted, dict) and pasted.get("reason") == "wrong_space_url":
                         raise RuntimeError(
@@ -2507,7 +2509,7 @@ class GoogleChatClient:
                     pass
                 filled_ok = False
                 try:
-                    box.fill(text)
+                    box.fill(plain_text)
                     filled_ok = True
                 except Exception:
                     filled_ok = False
@@ -2525,7 +2527,7 @@ class GoogleChatClient:
                                 el.dispatchEvent(new InputEvent('input', { bubbles: true, data: msg, inputType: 'insertText' }));
                             }
                         }""",
-                        text,
+                        plain_text,
                     )
                 clicked, btn_coords = _wait_and_click_send_button()
                 if not clicked:
