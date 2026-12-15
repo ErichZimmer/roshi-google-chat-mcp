@@ -12,20 +12,46 @@ like `@[Name]`.
 
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 from typing import Any
 
-# Default friendly shorthand aliases when spaces expose only formal display names / emails
-# (for instance, Roshi's Google account display name renders as `__` with FlashEvangelist@gmail.com).
+from .policy import DEFAULT_STATE_DIR
+
+# Built-in broadcast aliases only (zero PII in source code; users may define custom local aliases
+# such as nicknames in ~/.roshi-google-chat-mcp/mention_aliases.json).
 DEFAULT_MENTION_ALIASES: dict[str, tuple[str, ...]] = {
-    "roshi": ("flashevangelist@gmail.com", "flashevangelist", "brandon"),
-    "jz": ("johanna", "johannazollmann"),
-    "kit": ("roshiskit@gmail.com", "roshiskit"),
-    "kestrel": ("roshiskestrel@gmail.com", "roshiskestrel"),
-    "rowan": ("jzsrowan@gmail.com", "jzsrowan"),
     "all": ("everyone in this space",),
     "everyone": ("everyone in this space",),
 }
+
+
+def load_mention_aliases(state_dir: Path | str | None = None) -> dict[str, tuple[str, ...]]:
+    """Merge built-in generic aliases with optional user-configured aliases outside git."""
+    merged: dict[str, tuple[str, ...]] = dict(DEFAULT_MENTION_ALIASES)
+    sdir = Path(state_dir) if state_dir else Path(DEFAULT_STATE_DIR)
+    cfg_path = sdir / "mention_aliases.json"
+    if not cfg_path.is_file():
+        return merged
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                key = _normalize_token(str(k))
+                if not key:
+                    continue
+                if isinstance(v, str):
+                    vals = tuple(_normalize_token(v) for v in (v,) if _normalize_token(v))
+                elif isinstance(v, list):
+                    vals = tuple(_normalize_token(str(item)) for item in v if _normalize_token(str(item)))
+                else:
+                    vals = ()
+                if vals:
+                    merged[key] = vals
+    except Exception:
+        pass
+    return merged
 
 _MENTION_AT_RE = re.compile(r"(?<![A-Za-z0-9._+-])@")
 _CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")
@@ -155,8 +181,13 @@ def _member_search_fields(member: dict[str, str]) -> dict[str, Any]:
     }
 
 
-def _match_query_to_member(query: str, members: list[dict[str, str]]) -> dict[str, str] | None:
-    """Return the best matching Google Chat space member for `query`, or None."""
+def _match_query_to_member(
+    query: str,
+    members: list[dict[str, str]],
+    *,
+    aliases: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[dict[str, str], int] | None:
+    """Return `(best_member, score)` for `query`, or None."""
     q = _normalize_token(query)
     if not q or not members:
         return None
@@ -164,7 +195,8 @@ def _match_query_to_member(query: str, members: list[dict[str, str]]) -> dict[st
     # Never resolve @all / @everyone unless explicitly asked for all/everyone.
     wants_everyone = q in ("all", "everyone", "everyone in this space")
 
-    alias_targets = DEFAULT_MENTION_ALIASES.get(q, ())
+    alias_map = aliases if aliases is not None else DEFAULT_MENTION_ALIASES
+    alias_targets = alias_map.get(q, ())
     best_score = 0
     best_member: dict[str, str] | None = None
 
@@ -184,8 +216,6 @@ def _match_query_to_member(query: str, members: list[dict[str, str]]) -> dict[st
             score = 90
         elif q in fields["words"]:
             score = 85
-        elif len(q) >= 3 and fields["name"] and q in fields["name"]:
-            score = 70
         elif len(q) >= 3 and fields["email_local"] and q in fields["email_local"]:
             score = 65
 
@@ -193,21 +223,24 @@ def _match_query_to_member(query: str, members: list[dict[str, str]]) -> dict[st
             best_score = score
             best_member = member
 
-    return best_member
+    return (best_member, best_score) if best_member else None
 
 
 def _find_longest_member_prefix(
     candidate: dict[str, Any],
     members: list[dict[str, str]],
-) -> tuple[dict[str, str], str, int] | None:
+    *,
+    aliases: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[dict[str, str], str, int, int] | None:
     """Match the longest 1..4-word prefix of `candidate['query']` against live space members."""
     query = str(candidate.get("query") or "")
     start = int(candidate["start"])
 
     if candidate.get("bracketed"):
-        hit = _match_query_to_member(query, members)
-        if hit:
-            return hit, query, int(candidate["end"])
+        matched = _match_query_to_member(query, members, aliases=aliases)
+        if matched:
+            hit, score = matched
+            return hit, query, int(candidate["end"]), score
         return None
 
     # Split query into word boundaries with end offsets inside `query`.
@@ -218,27 +251,32 @@ def _find_longest_member_prefix(
         sub = query[:sub_end].rstrip(" \t.,;:!?")
         if not sub:
             continue
-        hit = _match_query_to_member(sub, members)
-        if hit:
-            return hit, sub, start + 1 + len(sub)
+        matched = _match_query_to_member(sub, members, aliases=aliases)
+        if matched:
+            hit, score = matched
+            return hit, sub, start + 1 + len(sub), score
         # Allow possessive @Rowan's -> matches Rowan while keeping "'s" in trailing text
         if wc == 1 and re.search(r"['’]s$", sub, re.IGNORECASE):
             stem = re.sub(r"['’]s$", "", sub, flags=re.IGNORECASE)
-            hit_stem = _match_query_to_member(stem, members)
-            if hit_stem:
-                return hit_stem, stem, start + 1 + len(stem)
+            matched_stem = _match_query_to_member(stem, members, aliases=aliases)
+            if matched_stem:
+                hit_stem, score_stem = matched_stem
+                return hit_stem, stem, start + 1 + len(stem), score_stem
     return None
 
 
 def resolve_mention_segments(
     text: str,
     members: list[dict[str, str]],
+    *,
+    aliases: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split `text` into coalesced text and resolved `@mention` segments."""
     candidates = extract_candidate_mentions(text)
     if not candidates or not members:
         return ([{"kind": "text", "text": text}] if text else []), []
 
+    eff_aliases = aliases if aliases is not None else load_mention_aliases()
     segments: list[dict[str, Any]] = []
     resolved_mentions: list[dict[str, Any]] = []
     cursor = 0
@@ -247,10 +285,10 @@ def resolve_mention_segments(
         c_start = int(cand["start"])
         if c_start < cursor:
             continue
-        matched = _find_longest_member_prefix(cand, members)
+        matched = _find_longest_member_prefix(cand, members, aliases=eff_aliases)
         if not matched:
             continue
-        member, matched_query, m_end = matched
+        member, matched_query, m_end, score = matched
         if c_start > cursor:
             segments.append({"kind": "text", "text": text[cursor:c_start]})
         segments.append(
@@ -258,6 +296,8 @@ def resolve_mention_segments(
                 "kind": "mention",
                 "raw": text[c_start:m_end],
                 "query": matched_query,
+                "score": score,
+                "start": c_start,
                 "member": member,
             }
         )
@@ -265,6 +305,8 @@ def resolve_mention_segments(
             {
                 "raw": text[c_start:m_end],
                 "query": matched_query,
+                "score": score,
+                "start": c_start,
                 "display_name": member.get("name") or member.get("announcement") or matched_query,
                 "email": member.get("email") or "",
             }
@@ -416,6 +458,8 @@ _READ_SEARCH_MENU_JS = """() => {
 _FIND_AND_SCROLL_OPTION_JS = """(target) => {
   const lb = document.querySelector('ul[role="listbox"][aria-label="Search menu"]');
   if (!lb) return null;
+  const lbRect = lb.getBoundingClientRect();
+  if (!lbRect || lbRect.width < 20 || lbRect.height < 20) return null;
   const tEmail = String((target && target.email) || '').trim().toLowerCase();
   const tAnn = String((target && target.announcement) || '').trim().toLowerCase();
   const opts = Array.from(lb.querySelectorAll('li[role="option"]'));
@@ -429,9 +473,17 @@ _FIND_AND_SCROLL_OPTION_JS = """(target) => {
   if (!hit) return null;
   try { hit.scrollIntoView({ block: 'nearest' }); } catch (e) {}
   const r = hit.getBoundingClientRect();
+  const lbNow = lb.getBoundingClientRect();
+  if (!r || r.width < 10 || r.height < 10 || !lbNow) return null;
+  const cx = Math.round(r.left + r.width / 2);
+  const cy = Math.round(r.top + r.height / 2);
+  // Strictly refuse coordinates outside Search menu bounds so clicks can never hit Send button underneath.
+  if (cx < lbNow.left + 4 || cx > lbNow.right - 4 || cy < lbNow.top + 4 || cy > lbNow.bottom - 4) {
+    return null;
+  }
   return {
-    x: Math.round(r.left + r.width / 2),
-    y: Math.round(r.top + r.height / 2),
+    x: cx,
+    y: cy,
     email: hit.getAttribute('data-email') || '',
   };
 }"""
@@ -543,10 +595,10 @@ def _insert_plain_text_chunk(page: Any, chunk: str) -> None:
     for idx, line in enumerate(parts):
         if idx > 0:
             _cdp_press_shift_enter(page)
-            page.wait_for_timeout(35)
+            page.wait_for_timeout(50)
         if line:
             _cdp_insert_text(page, line)
-            page.wait_for_timeout(35)
+            page.wait_for_timeout(65)
 
 
 def _insert_mention_chip(page: Any, member: dict[str, str], query: str) -> tuple[bool, bool]:
@@ -561,11 +613,17 @@ def _insert_mention_chip(page: Any, member: dict[str, str], query: str) -> tuple
         if isinstance(opt, dict) and opt.get("x"):
             break
 
-    # If member did not fit in the unfiltered @ list, type filter text cleanly and retry
-    if not opt and query:
-        _cdp_insert_text(page, query)
+    # If member did not fit in the unfiltered @ list (or lies outside visible bounds), type filter text cleanly
+    filter_tok = query
+    if filter_tok and " " in filter_tok:
+        toks = [t.strip(".,;:!?") for t in filter_tok.split() if t.strip(".,;:!?")]
+        if toks:
+            filter_tok = toks[-1]
+
+    if not opt and filter_tok:
+        _cdp_insert_text(page, filter_tok)
         typed_query = True
-        for _ in range(6):
+        for _ in range(7):
             page.wait_for_timeout(160)
             opt = page.evaluate(_FIND_AND_SCROLL_OPTION_JS, member)
             if isinstance(opt, dict) and opt.get("x"):
@@ -592,40 +650,43 @@ def compose_message_with_native_mentions(
     text: str,
     *,
     slug: str = "",
+    state_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Compose `text` in Google Chat Web using real `@mention` chips when candidates match space members."""
     candidates = extract_candidate_mentions(text)
     if not candidates:
         return {"used_native_mentions": False, "mentions": []}
 
+    aliases = load_mention_aliases(state_dir=state_dir)
     members = probe_space_mention_members(page, slug=slug)
-    segments, resolved_mentions = resolve_mention_segments(text, members)
+    segments, resolved_mentions = resolve_mention_segments(text, members, aliases=aliases)
 
-    # Google Chat's unfiltered `@` list only shows the first ~4 people in larger spaces.
-    # For any unresolved `@candidate`, probe `@<first_token>` directly so `@E`, `@Rowan`, etc. resolve!
-    resolved_starts = {
-        int(c["start"])
-        for c in candidates
-        if any(str(c["raw"]).startswith(str(r["raw"])) for r in resolved_mentions)
-    }
-    unresolved_filters: list[str] = []
+    resolved_by_start = {int(r.get("start") or -1): r for r in resolved_mentions}
+    filter_queries: list[str] = []
     for cand in candidates:
-        if int(cand["start"]) in resolved_starts:
-            continue
+        c_start = int(cand["start"])
+        res = resolved_by_start.get(c_start)
         q = str(cand.get("query") or "").strip()
         if not q:
             continue
-        first_tok = q.split()[0].rstrip(".,;:!?")
-        if first_tok and first_tok.lower() not in ("all", "everyone"):
-            unresolved_filters.append(first_tok)
-            if first_tok.lower().endswith(("'s", "\u2019s")) and len(first_tok) > 2:
-                unresolved_filters.append(first_tok[:-2])
+        toks = [t.rstrip(".,;:!?") for t in q.split() if t.rstrip(".,;:!?")]
+        # Probe whenever unresolved OR when a multi-word mention resolved only a single prefix word
+        needs_probe = (res is None) or (
+            len(toks) >= 2 and len(str(res.get("query") or "").split()) < 2
+        )
+        if not needs_probe:
+            continue
+        for tok in (toks[0], toks[-1]):
+            if tok and tok.lower() not in ("all", "everyone"):
+                filter_queries.append(tok)
+                if tok.lower().endswith(("'s", "\u2019s")) and len(tok) > 2:
+                    filter_queries.append(tok[:-2])
 
-    if unresolved_filters:
-        filtered_members = probe_space_mention_members(page, slug=slug, filter_queries=unresolved_filters)
+    if filter_queries:
+        filtered_members = probe_space_mention_members(page, slug=slug, filter_queries=filter_queries)
         if filtered_members:
             _merge_members(members, filtered_members)
-            segments, resolved_mentions = resolve_mention_segments(text, members)
+            segments, resolved_mentions = resolve_mention_segments(text, members, aliases=aliases)
 
     if not members or not resolved_mentions:
         return {"used_native_mentions": False, "mentions": []}

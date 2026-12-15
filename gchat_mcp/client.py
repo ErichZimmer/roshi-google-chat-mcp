@@ -2448,7 +2448,12 @@ class GoogleChatClient:
 
             if "@" in text:
                 try:
-                    m_res = compose_message_with_native_mentions(page, text, slug=slug)
+                    m_res = compose_message_with_native_mentions(
+                        page,
+                        text,
+                        slug=slug,
+                        state_dir=self.store.state_dir,
+                    )
                     if isinstance(m_res, dict) and m_res.get("used_native_mentions") and int(m_res.get("len") or 0) > 0:
                         mentions_used = list(m_res.get("mentions") or [])
                         send_method = "native_mentions"

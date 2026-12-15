@@ -38,9 +38,11 @@ def test_extract_candidate_mentions_ignores_emails_and_code_spans() -> None:
     assert len(cands) == 3
 
 
-def test_resolve_mention_segments_longest_prefix_aliases_and_non_members() -> None:
+def test_resolve_mention_segments_longest_prefix_aliases_and_non_members(tmp_path: Path) -> None:
+    (tmp_path / "mention_aliases.json").write_text('{"roshi": ["flashevangelist@gmail.com"]}', encoding="utf-8")
+    aliases = mentions_web.load_mention_aliases(state_dir=tmp_path)
     msg = "Hey @Roshi and @JZ's Rowan! Check `@PreCrisis` or @PreCrisis and @Rowan's idea, plus @Roshi's Kestrel."
-    segs, mentions = mentions_web.resolve_mention_segments(msg, SAMPLE_MEMBERS)
+    segs, mentions = mentions_web.resolve_mention_segments(msg, SAMPLE_MEMBERS, aliases=aliases)
 
     emails = [m["email"] for m in mentions]
     assert emails == [
@@ -59,6 +61,70 @@ def test_resolve_mention_segments_longest_prefix_aliases_and_non_members() -> No
         "@Rowan",
         "@Roshi's Kestrel",
     ]
+
+
+def test_default_mention_aliases_contains_zero_pii() -> None:
+    assert set(mentions_web.DEFAULT_MENTION_ALIASES.keys()) == {"all", "everyone"}
+
+
+def test_multiword_mention_probes_full_target_instead_of_truncating_to_kit(tmp_path: Path) -> None:
+    kit_member = {"email": "kit@example.com", "name": "Roshi's Kit", "announcement": "Roshi's Kit, kit@example.com", "text": "Roshi's Kit kit@example.com"}
+    kestrel_member = {"email": "kestrel@example.com", "name": "Roshi's Kestrel", "announcement": "Roshi's Kestrel, kestrel@example.com", "text": "Roshi's Kestrel kestrel@example.com"}
+    state: dict[str, Any] = {"popup_open": False, "chips": 0, "buf": "", "filter": ""}
+
+    class _FakeCDPClient:
+        def dispatch(self, action: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            method = params.get("method")
+            p = params.get("params") or {}
+            if method == "Input.dispatchKeyEvent" and p.get("type") == "char" and p.get("text") == "@":
+                state["popup_open"] = True
+                state["filter"] = ""
+                state["buf"] += "@"
+            elif method == "Input.insertText":
+                txt = str(p.get("text") or "")
+                state["buf"] += txt
+                if state["popup_open"]:
+                    state["filter"] += txt
+            elif method == "Input.dispatchMouseEvent" and p.get("type") == "mouseReleased" and state["popup_open"] and p["y"] == 280:
+                state["chips"] += 1
+                state["popup_open"] = False
+            return {"result": {}}
+
+    class _FakePage:
+        url = "https://chat.google.com/u/0/app/chat/AAQArJOD54w"
+        tab_id = 78
+
+        def __init__(self) -> None:
+            self.client = _FakeCDPClient()
+            self.keyboard = mock.MagicMock()
+
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+        def evaluate(self, script: str, arg: Any = None) -> Any:
+            if "location.href" in script and "selectAll" in script:
+                state["buf"] = ""
+                state["popup_open"] = False
+                state["filter"] = ""
+                return {"ok": True, "x": 320, "y": 500}
+            if 'aria-label="Search menu"' in script and "members:" in script:
+                if "kestrel" in state["filter"].lower():
+                    return {"open": state["popup_open"], "members": [kestrel_member]}
+                return {"open": state["popup_open"], "members": [kit_member]}
+            if "scrollIntoView" in script and isinstance(arg, dict):
+                return {"x": 420, "y": 280, "email": arg.get("email", "")}
+            if "querySelectorAll('span.fWwrkf" in script:
+                return {"count": state["chips"], "len": len(state["buf"])}
+            return None
+
+    res = mentions_web.compose_message_with_native_mentions(
+        _FakePage(),
+        "Hey @Roshi's Kit and @Roshi's Kestrel!",
+        slug="AAQArJOD54w",
+        state_dir=tmp_path,
+    )
+    assert res["used_native_mentions"] is True
+    assert [m["email"] for m in res["mentions"]] == ["kit@example.com", "kestrel@example.com"]
 
 
 def test_resolve_mention_segments_requires_explicit_all_or_everyone() -> None:
