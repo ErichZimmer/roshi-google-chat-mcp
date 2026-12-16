@@ -161,15 +161,9 @@ def _now_iso() -> str:
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
-    if os.name != "nt":
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+    from .config_store import atomic_write_json
+
+    atomic_write_json(path, data, indent=2, ensure_ascii=False, mode=0o600)
 
 
 def _b64url(data: bytes) -> str:

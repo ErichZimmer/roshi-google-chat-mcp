@@ -230,13 +230,17 @@ def _is_target_bridge_installed(
     return bool(st.get("extension_installed"))
 
 
-def _cdp_fallback_forced_by_env() -> bool:
-    return (os.environ.get("ROSHI_ALLOW_CDP_FALLBACK") or "").strip().lower() in ("1", "true", "yes", "on")
+def _cdp_fallback_forced_by_env(*, state_dir: Path | str | None = None, account: str | None = None) -> bool:
+    from .config_store import get_effective_bool
+
+    return get_effective_bool("allow_cdp_fallback", state_dir=state_dir, account=account, default=False)
 
 
-def _focus_steal_allowed_by_env() -> bool:
+def _focus_steal_allowed_by_env(*, state_dir: Path | str | None = None, account: str | None = None) -> bool:
     """Return True only when the user explicitly opts into background window/tab focus stealing."""
-    return (os.environ.get("ROSHI_GCHAT_ALLOW_FOCUS_STEAL") or "").strip().lower() in ("1", "true", "yes", "on")
+    from .config_store import get_effective_bool
+
+    return get_effective_bool("allow_focus_steal", state_dir=state_dir, account=account, default=False)
 
 
 def ensure_twin_bridge_session(
