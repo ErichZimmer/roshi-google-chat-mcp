@@ -468,3 +468,70 @@ def test_navigate_web_space_skips_goto_when_already_on_space_or_dirty(tmp_path: 
     with pytest.raises(RuntimeError, match="beforeunload guard"):
         client._navigate_web_space(dirty_page, prof, "spaces/NEWROOM")
     dirty_page.goto.assert_not_called()
+
+
+def test_twin_bridge_focus_safe_defaults_and_opt_in_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ROSHI_GCHAT_ALLOW_FOCUS_STEAL", raising=False)
+    client = twin_bridge_client.TwinBridgeClient(mcp_id="test", session_id="s1")
+
+    dispatched: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_dispatch(action: str, params: dict[str, Any] | None = None, **_: Any) -> Any:
+        p = dict(params or {})
+        dispatched.append((action, p))
+        if action == "tabs.list":
+            return {
+                "tabs": [
+                    {"id": 301, "url": "https://chat.google.com/u/0/app/chat/AAA", "status": "complete", "active": False}
+                ]
+            }
+        if action == "scripting.action":
+            return {"result": {"url": "https://chat.google.com/u/0/app/chat/AAA", "readyState": "complete"}}
+        if action == "tabs.ensure":
+            return {"tab": {"id": 302, "url": p.get("url", ""), "status": "complete"}, "opened_new": True}
+        return {"ok": True}
+
+    with mock.patch.object(client, "dispatch", side_effect=_fake_dispatch):
+        # 1. Default ensure_tab -> activate=False
+        tab, opened = client.ensure_tab("https://chat.google.com/u/0/")
+        assert tab["id"] == 302 and opened is True
+        assert dispatched[-1][0] == "tabs.ensure"
+        assert dispatched[-1][1]["activate"] is False
+
+        # 2. Default open_context_and_page (reusing existing tab) -> never calls tabs.activate
+        dispatched.clear()
+        ctx, page, opened_ctx = client.open_context_and_page("https://chat.google.com/u/0/")
+        assert page.tab_id == 301 and opened_ctx is False
+        assert [a for a, _ in dispatched if a == "tabs.activate"] == []
+
+        # 3. Default open_context_and_page (opening new tab) -> passes activate=False to tabs.ensure
+        dispatched.clear()
+        _ctx2, page2, opened_new2 = client.open_context_and_page("https://chat.google.com/u/0/", force_new=True)
+        assert page2.tab_id == 302 and opened_new2 is True
+        ensure_calls = [p for a, p in dispatched if a == "tabs.ensure"]
+        assert len(ensure_calls) == 1 and ensure_calls[0]["activate"] is False
+
+        # 4. Default TwinBridgeContext.new_page -> activate=False
+        dispatched.clear()
+        ctx.new_page("https://chat.google.com/u/0/")
+        assert dispatched[-1][0] == "tabs.ensure"
+        assert dispatched[-1][1]["activate"] is False
+
+        # 5. Explicit activate=True is honored
+        dispatched.clear()
+        client.open_context_and_page("https://chat.google.com/u/0/", activate=True)
+        assert [a for a, _ in dispatched if a == "tabs.activate"] == ["tabs.activate"]
+
+        dispatched.clear()
+        client.ensure_tab("https://chat.google.com/u/0/", activate=True)
+        assert dispatched[-1][1]["activate"] is True
+
+        # 6. Env var opt-in ROSHI_GCHAT_ALLOW_FOCUS_STEAL=1 enables focus when desired
+        monkeypatch.setenv("ROSHI_GCHAT_ALLOW_FOCUS_STEAL", "1")
+        dispatched.clear()
+        client.open_context_and_page("https://chat.google.com/u/0/")
+        assert [a for a, _ in dispatched if a == "tabs.activate"] == ["tabs.activate"]
+
+        dispatched.clear()
+        client.ensure_tab("https://chat.google.com/u/0/")
+        assert dispatched[-1][1]["activate"] is True

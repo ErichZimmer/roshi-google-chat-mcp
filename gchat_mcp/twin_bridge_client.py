@@ -234,6 +234,11 @@ def _cdp_fallback_forced_by_env() -> bool:
     return (os.environ.get("ROSHI_ALLOW_CDP_FALLBACK") or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _focus_steal_allowed_by_env() -> bool:
+    """Return True only when the user explicitly opts into background window/tab focus stealing."""
+    return (os.environ.get("ROSHI_GCHAT_ALLOW_FOCUS_STEAL") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def ensure_twin_bridge_session(
     target_url: str,
     *,
@@ -530,17 +535,18 @@ class TwinBridgeClient:
         url: str,
         *,
         match_prefixes: list[str] | None = None,
-        activate: bool = True,
+        activate: bool = False,
         navigate_if_different: bool = False,
         indicator: dict[str, Any] | None = None,
         exclude_tab_ids: list[int] | set[int] | None = None,
         force_new: bool = False,
         timeout: float = 40.0,
     ) -> tuple[dict[str, Any], bool]:
+        effective_activate = bool(activate or _focus_steal_allowed_by_env())
         payload: dict[str, Any] = {
             "url": url,
             "match_prefixes": ["__never_reuse__"] if force_new else match_prefixes,
-            "activate": activate,
+            "activate": effective_activate,
             "navigate_if_different": navigate_if_different,
             "indicator": indicator,
             "timeout_ms": int(timeout * 1000),
@@ -562,13 +568,14 @@ class TwinBridgeClient:
         target_url: str,
         *,
         match_prefixes: list[str] | None = None,
-        activate: bool = True,
+        activate: bool = False,
         service_name: str = "TWiN's Bridge",
         status_text: str = "Agent Active",
         exclude_tab_ids: list[int] | set[int] | None = None,
         force_new: bool = False,
         probe_timeout: float = 3.5,
     ) -> tuple["TwinBridgeContext", "TwinBridgePage", bool]:
+        effective_activate = bool(activate or _focus_steal_allowed_by_env())
         indicator = {
             "serviceName": service_name,
             "statusText": status_text,
@@ -610,7 +617,7 @@ class TwinBridgeClient:
                     excluded.add(tid)
                     continue
                 if self.is_tab_responsive(tid, timeout=probe_timeout):
-                    if activate:
+                    if effective_activate:
                         try:
                             self.dispatch("tabs.activate", {"tabId": tid}, timeout=6.0)
                         except Exception:
@@ -635,7 +642,7 @@ class TwinBridgeClient:
         tab, opened_new = self.ensure_tab(
             target_url,
             match_prefixes=match_prefixes,
-            activate=activate,
+            activate=effective_activate,
             indicator=indicator,
             exclude_tab_ids=excluded or None,
             force_new=force_new,
@@ -974,8 +981,8 @@ class TwinBridgeContext:
             if t.get("id")
         ]
 
-    def new_page(self, url: str = "https://roshi.servers.local/") -> TwinBridgePage:
-        tab, _ = self.client.ensure_tab(url, match_prefixes=["__never_reuse__"], activate=True)
+    def new_page(self, url: str = "https://roshi.servers.local/", *, activate: bool = False) -> TwinBridgePage:
+        tab, _ = self.client.ensure_tab(url, match_prefixes=["__never_reuse__"], activate=activate)
         return TwinBridgePage(self.client, int(tab["id"]), initial_url=str(tab.get("url") or url))
 
     def cookies(self, urls: str | list[str] | None = None) -> list[dict[str, Any]]:

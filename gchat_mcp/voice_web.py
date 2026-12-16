@@ -29,6 +29,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .twin_bridge_client import _focus_steal_allowed_by_env
+
 CHROME_NATIVE_MSG_SAFE_B64_LIMIT = 650_000
 VOICE_B64_CHUNK_SIZE = 400_000
 MAX_VOICE_DURATION_SECONDS = 185.0
@@ -255,6 +257,23 @@ def _unwrap_cdp_eval_result(res: Any) -> Any:
         if "value" in cur:
             return cur["value"]
     return cur
+
+
+def bring_tab_to_front_if_allowed(page: Any, *, allow_focus: bool = False) -> bool:
+    """Dispatch CDP `Page.bringToFront` only when explicitly requested or enabled via `ROSHI_GCHAT_ALLOW_FOCUS_STEAL`."""
+    if not (allow_focus or _focus_steal_allowed_by_env()):
+        return False
+    if not (hasattr(page, "client") and hasattr(page, "tab_id")):
+        return False
+    try:
+        page.client.dispatch(
+            "cdp.command",
+            {"tabId": page.tab_id, "method": "Page.bringToFront", "params": {}},
+            timeout=5.0,
+        )
+        return True
+    except Exception:
+        return False
 
 
 def eval_with_user_gesture(page: Any, expression: str, *, timeout: float = 45.0) -> Any:

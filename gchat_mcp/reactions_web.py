@@ -18,7 +18,7 @@ import re
 import unicodedata
 from typing import Any
 
-from .voice_web import eval_with_user_gesture
+from .voice_web import bring_tab_to_front_if_allowed, eval_with_user_gesture
 
 _VARIATION_SELECTOR_16 = "\ufe0f"
 
@@ -974,19 +974,9 @@ def list_reactions_on_page(
     }
 
 
-def _bring_tab_to_front_if_cdp(page: Any) -> bool:
-    """Bring Chrome tab to foreground so Google Chat's virtualized emoji picker renders."""
-    if not (hasattr(page, "client") and hasattr(page, "tab_id")):
-        return False
-    try:
-        page.client.dispatch(
-            "cdp.command",
-            {"tabId": page.tab_id, "method": "Page.bringToFront", "params": {}},
-            timeout=5.0,
-        )
-        return True
-    except Exception:
-        return False
+def _bring_tab_to_front_if_cdp(page: Any, *, allow_focus: bool = False) -> bool:
+    """Bring Chrome tab to foreground only when explicitly allowed via opt-in or env var."""
+    return bring_tab_to_front_if_allowed(page, allow_focus=allow_focus)
 
 
 def _type_picker_search(page: Any, input_coords: dict[str, Any] | None, term: str) -> bool:

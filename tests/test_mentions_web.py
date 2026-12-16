@@ -13,7 +13,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from gchat_mcp import auth, mentions_web, policy, vault  # noqa: E402
+from gchat_mcp import auth, mentions_web, policy, reactions_web, vault  # noqa: E402
 from gchat_mcp.client import GoogleChatClient  # noqa: E402
 
 SAMPLE_MEMBERS = [
@@ -532,3 +532,118 @@ def test_web_send_message_and_dry_run_normalize_markdown_bold(tmp_path: Path) ->
     assert out["send_method"] == "clipboard_paste"
     assert pasted_args and pasted_args[0]["text"] == expected
     assert out["message"]["text"] == expected
+
+
+def test_cdp_bring_tab_to_front_gated_by_default_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ROSHI_GCHAT_ALLOW_FOCUS_STEAL", raising=False)
+
+    cdp_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeClient:
+        def dispatch(self, action: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            cdp_calls.append((action, dict(params)))
+            return {"result": {}}
+
+    class _FakePage:
+        tab_id = 404
+
+        def __init__(self) -> None:
+            self.client = _FakeClient()
+
+    page = _FakePage()
+
+    # Default: neither mentions_web nor reactions_web steals focus via Page.bringToFront
+    assert mentions_web._bring_tab_to_front(page) is False
+    assert reactions_web._bring_tab_to_front_if_cdp(page) is False
+    assert cdp_calls == []
+
+    # Explicit opt-in parameter dispatches Page.bringToFront
+    assert mentions_web._bring_tab_to_front(page, allow_focus=True) is True
+    assert reactions_web._bring_tab_to_front_if_cdp(page, allow_focus=True) is True
+    assert [p.get("method") for _a, p in cdp_calls] == ["Page.bringToFront", "Page.bringToFront"]
+
+    # Env var opt-in ROSHI_GCHAT_ALLOW_FOCUS_STEAL=1 dispatches Page.bringToFront
+    cdp_calls.clear()
+    monkeypatch.setenv("ROSHI_GCHAT_ALLOW_FOCUS_STEAL", "1")
+    assert mentions_web._bring_tab_to_front(page) is True
+    assert reactions_web._bring_tab_to_front_if_cdp(page) is True
+    assert len(cdp_calls) == 2
+    assert all(a == "cdp.command" and p.get("method") == "Page.bringToFront" and p.get("tabId") == 404 for a, p in cdp_calls)
+
+
+def test_compose_mentions_and_add_reaction_do_not_steal_focus_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ROSHI_GCHAT_ALLOW_FOCUS_STEAL", raising=False)
+    front_calls: list[str] = []
+    state = {"popup_open": False, "chips": 0, "buf": ""}
+
+    class _FakeCDPClient:
+        def dispatch(self, action: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            method = params.get("method")
+            p = params.get("params") or {}
+            if method == "Page.bringToFront":
+                front_calls.append("Page.bringToFront")
+            elif method == "Runtime.evaluate":
+                expr = str(p.get("expression") or "")
+                if "already_reacted" in expr:
+                    return {
+                        "result": {
+                            "result": {
+                                "type": "object",
+                                "value": {
+                                    "found": True,
+                                    "action": "already_reacted",
+                                    "matchedBy": "text_match",
+                                    "emoji": "👍",
+                                    "reactions": [],
+                                },
+                            }
+                        }
+                    }
+            elif method == "Input.dispatchMouseEvent" and p.get("type") == "mouseReleased":
+                if state["popup_open"] and p["y"] == 280:
+                    state["chips"] += 1
+                    state["popup_open"] = False
+            elif method == "Input.dispatchKeyEvent" and p.get("type") == "char" and p.get("text") == "@":
+                state["popup_open"] = True
+            return {"result": {}}
+
+    class _FakePage:
+        url = "https://chat.google.com/u/0/app/chat/AAQAQYEuMFM"
+        tab_id = 505
+
+        def __init__(self) -> None:
+            self.client = _FakeCDPClient()
+            self.keyboard = mock.MagicMock()
+
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+        def evaluate(self, script: str, arg: Any = None) -> Any:
+            s = str(script)
+            if "location.href" in s and "selectAll" in s:
+                return {"ok": True, "x": 320, "y": 500}
+            if 'aria-label="Search menu"' in s and "members:" in s:
+                return {"open": state["popup_open"], "members": SAMPLE_MEMBERS}
+            if "scrollIntoView" in s and isinstance(arg, dict):
+                return {"x": 420, "y": 280, "email": arg.get("email", "")}
+            if "querySelectorAll('span.fWwrkf" in s:
+                return {"count": state["chips"], "len": 10}
+            if "action: 'already_reacted'" in s:
+                return {"found": True, "action": "already_reacted", "matchedBy": "text_match", "emoji": "👍", "reactions": []}
+            return None
+
+    page = _FakePage()
+    res_m = mentions_web.compose_message_with_native_mentions(page, "Hi @Rowan!", slug="AAQAQYEuMFM")
+    assert res_m["used_native_mentions"] is True
+    res_r = reactions_web.add_reaction_on_page(page, "👍", text_match="hello")
+    assert res_r["status"] == "already_reacted"
+    assert front_calls == []
+
+    # Opt-in via ROSHI_GCHAT_ALLOW_FOCUS_STEAL=1 restores Page.bringToFront in both flows
+    monkeypatch.setenv("ROSHI_GCHAT_ALLOW_FOCUS_STEAL", "1")
+    state["chips"] = 0
+    res_m2 = mentions_web.compose_message_with_native_mentions(page, "Hi @Rowan!", slug="AAQAQYEuMFM")
+    assert res_m2["used_native_mentions"] is True
+    res_r2 = reactions_web.add_reaction_on_page(page, "👍", text_match="hello")
+    assert res_r2["status"] == "already_reacted"
+    assert len(front_calls) == 2

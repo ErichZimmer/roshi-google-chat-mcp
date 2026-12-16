@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .policy import DEFAULT_STATE_DIR
+from .voice_web import bring_tab_to_front_if_allowed
 
 # Built-in broadcast aliases only (zero PII in source code; users may define custom local aliases
 # such as nicknames in ~/.roshi-google-chat-mcp/mention_aliases.json).
@@ -378,18 +379,9 @@ def resolve_mention_segments(
     return merged, resolved_mentions
 
 
-def _bring_tab_to_front(page: Any) -> bool:
-    if not (hasattr(page, "client") and hasattr(page, "tab_id")):
-        return False
-    try:
-        page.client.dispatch(
-            "cdp.command",
-            {"tabId": page.tab_id, "method": "Page.bringToFront", "params": {}},
-            timeout=5.0,
-        )
-        return True
-    except Exception:
-        return False
+def _bring_tab_to_front(page: Any, *, allow_focus: bool = False) -> bool:
+    """Bring Chrome tab to foreground only when explicitly allowed via opt-in or env var."""
+    return bring_tab_to_front_if_allowed(page, allow_focus=allow_focus)
 
 
 def _cdp_click(page: Any, x: int, y: int) -> None:
