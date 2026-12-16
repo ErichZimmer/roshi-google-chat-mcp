@@ -455,6 +455,16 @@ def test_normalize_web_markdown_bold_converts_bold_and_preserves_code_lists_math
     # Must be strictly idempotent
     assert fn(normalized) == normalized
 
+    # Parenthesized, angle-bracketed, Markdown-link, and balanced-paren URLs must never be mangled
+    assert fn("(see https://example.com/__foo__)") == "(see https://example.com/__foo__)"
+    assert fn("(see https://example.com/**foo**)") == "(see https://example.com/**foo**)"
+    assert fn("<https://example.com/__foo__>") == "<https://example.com/__foo__>"
+    assert fn("[click](https://example.com/__foo__)") == "[click](https://example.com/__foo__)"
+    assert fn("https://en.wikipedia.org/wiki/Foo_(bar)/__baz__") == "https://en.wikipedia.org/wiki/Foo_(bar)/__baz__"
+    assert fn("https://example.com/a?x=(1)&y=__2__") == "https://example.com/a?x=(1)&y=__2__"
+    assert fn("(**https://example.com/__foo__**)") == "(*https://example.com/__foo__*)"
+    assert fn("__foo__bar__") == "__foo__bar__"
+
 
 def test_extract_candidate_mentions_handles_mention_inside_bold() -> None:
     msg = mentions_web.normalize_web_markdown_bold("**Hey @Rowan** please check **@Kestrel**!")

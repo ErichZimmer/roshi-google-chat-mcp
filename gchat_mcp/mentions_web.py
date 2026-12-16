@@ -56,15 +56,30 @@ def load_mention_aliases(state_dir: Path | str | None = None) -> dict[str, tuple
 
 _MENTION_AT_RE = re.compile(r"(?<![A-Za-z0-9._+-])@")
 _CODE_SPAN_RE = re.compile(r"(?<!`)(`{3,})(?!`)[\s\S]*?(?<!`)\1(?!`)|``[^`\n]+``|`[^`\n]+`")
-_URL_SPAN_RE = re.compile(
-    r"https?://[^\s<>()]+?(?=\*\*(?:\s|$|[.,;:!?])|[.,;:!?]*(?:\s|$))"
-)
+_URL_CANDIDATE_RE = re.compile(r"https?://[^\s<>]+")
 _DUNDER_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])__[A-Za-z0-9_]+__(?:\.[A-Za-z0-9_]+|/)")
 _WEB_BOLD_RE = re.compile(
     r"(?<!\*)\*\*\*(?!\*)(?!\s|[,.;:!?)\]}](?:\s|$))([^\n*]+?)(?<!\s)(?<!\*)\*\*\*(?!\*)"
     r"|(?<!\*)\*\*(?!\*)(?!\s|[,.;:!?)\]}](?:\s|$))([^\n]+?)(?<!\s)(?<!\*)\*\*(?!\*)"
-    r"|(?<![A-Za-z0-9_*])__(?![\s_*]|[,.;:!?)\]}](?:\s|$))([^\n]+?)(?<![\s_*])__(?![A-Za-z0-9_*/]|\.[A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_*])__(?![\s_*]|[,.;:!?)\]}](?:\s|$))((?:[^_\n]|_(?!_))+?)(?<![\s_*])__(?![A-Za-z0-9_*/]|\.[A-Za-z0-9_])"
 )
+
+
+def _trim_url_span(text: str, start: int, end: int) -> int:
+    """Trim trailing punctuation, unbalanced closing parens, and outer bold delimiters from a URL candidate."""
+    while end > start:
+        ch = text[end - 1]
+        if ch in ".,;:!?":
+            end -= 1
+        elif ch == ")" and text[start:end].count(")") > text[start:end].count("("):
+            end -= 1
+        elif text[start:end].endswith("**") and start >= 2 and text[start - 2 : start] == "**":
+            end -= 2
+        elif text[start:end].endswith("__") and start >= 2 and text[start - 2 : start] == "__":
+            end -= 2
+        else:
+            break
+    return end
 
 
 def _mask_code_spans(text: str, fill_char: str = " ") -> str:
@@ -81,8 +96,9 @@ def _mask_non_markdown_spans(text: str) -> str:
     """Mask code spans, URLs, and dunder paths with non-whitespace placeholders while preserving indices."""
     chars = list(_mask_code_spans(text, fill_char="C"))
     masked_code = "".join(chars)
-    for m in _URL_SPAN_RE.finditer(masked_code):
-        for i in range(m.start(), m.end()):
+    for m in _URL_CANDIDATE_RE.finditer(masked_code):
+        end = _trim_url_span(text, m.start(), m.end())
+        for i in range(m.start(), end):
             if chars[i] != "\n":
                 chars[i] = "U"
     masked_urls = "".join(chars)
