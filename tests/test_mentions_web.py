@@ -414,3 +414,121 @@ def test_clipboard_paste_fallback_strips_accidental_mention_brackets(tmp_path: P
 
     assert out["send_method"] == "clipboard_paste"
     assert pasted_args and pasted_args[0]["text"] == "Hi @E and @Roshi!"
+
+
+def test_normalize_web_markdown_bold_converts_bold_and_preserves_code_lists_math_urls() -> None:
+    fn = mentions_web.normalize_web_markdown_bold
+
+    # Basic & multiple bold phrases on one line
+    assert fn("**bold**") == "*bold*"
+    assert fn("**First** and **Second**, plus **Third**!") == "*First* and *Second*, plus *Third*!"
+    assert fn("***Important***") == "*_Important_*"
+    assert fn("__Dunder bold__ and _italic_") == "*Dunder bold* and _italic_"
+
+    # Multi-line with bullet lists, math, code spans, and fenced blocks
+    msg = (
+        "**Release Summary**\n"
+        "* plain bullet item\n"
+        "* **Bold bullet**: ready\n"
+        "- **Second**: math 2 * 3 * 4 and spaced 2 ** 3 ** 4\n"
+        "Keep `**inline**` and ``**double**`` plus **Run `pytest` now** and **Keep `**inner**` safe**.\n"
+        "```python\n"
+        "val = '**fenced**'\n"
+        "```\n"
+        "Check __init__.py, my__var__name, ****, ** **, https://example.com/a__b__c, "
+        "https://example.com/__foo__, and **https://example.com/__foo__**."
+    )
+    expected = (
+        "*Release Summary*\n"
+        "* plain bullet item\n"
+        "* *Bold bullet*: ready\n"
+        "- *Second*: math 2 * 3 * 4 and spaced 2 ** 3 ** 4\n"
+        "Keep `**inline**` and ``**double**`` plus *Run `pytest` now* and *Keep `**inner**` safe*.\n"
+        "```python\n"
+        "val = '**fenced**'\n"
+        "```\n"
+        "Check __init__.py, my__var__name, ****, ** **, https://example.com/a__b__c, "
+        "https://example.com/__foo__, and *https://example.com/__foo__*."
+    )
+    normalized = fn(msg)
+    assert normalized == expected
+    # Must be strictly idempotent
+    assert fn(normalized) == normalized
+
+
+def test_extract_candidate_mentions_handles_mention_inside_bold() -> None:
+    msg = mentions_web.normalize_web_markdown_bold("**Hey @Rowan** please check **@Kestrel**!")
+    assert msg == "*Hey @Rowan* please check *@Kestrel*!"
+    segs, mentions = mentions_web.resolve_mention_segments(msg, SAMPLE_MEMBERS)
+    assert [m["email"] for m in mentions] == ["jzsrowan@gmail.com", "roshiskestrel@gmail.com"]
+    assert "".join(s["text"] for s in segs if s["kind"] == "text") == "*Hey * please check **!"
+
+
+def test_web_send_message_and_dry_run_normalize_markdown_bold(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    vault_dir = tmp_path / "vault"
+    store = auth.AccountStore(state_dir=state_dir)
+    pol = policy.PrivacyPolicy(path=state_dir / "privacy_policy.json")
+    chat_vault = vault.ChatVault(vault_dir=vault_dir, policy=pol)
+    prof = store.upsert_account(
+        auth.AccountProfile(
+            alias="kit_web",
+            mode="web",
+            email="roshiskit@gmail.com",
+            extra={"auth_source": "twin_bridge", "browser": "chrome"},
+        ),
+        make_default=True,
+    )
+    chat_vault.upsert_space(
+        "kit_web",
+        {"space_id": "spaces/AAQArJOD54w", "display_name": "TWiN", "space_type": "SPACE", "web_group_id": "space/AAQArJOD54w"},
+    )
+
+    pasted_args: list[Any] = []
+
+    class _MockPage:
+        url = "https://chat.google.com/u/0/app/chat/AAQArJOD54w"
+        tab_id = 93
+        _debugger_attached = False
+
+        def __init__(self) -> None:
+            self.client = mock.MagicMock()
+            self.keyboard = mock.MagicMock()
+
+        def locator(self, _sel: str) -> Any:
+            m = mock.MagicMock()
+            m.first.count.return_value = 0
+            return m
+
+        def wait_for_timeout(self, _ms: float) -> None:
+            pass
+
+        def evaluate(self, script: str, arg: Any = None) -> Any:
+            if "ClipboardEvent" in script:
+                pasted_args.append(arg)
+                return {"ok": True, "len": len((arg or {}).get("text") or "")}
+            if "location.href" in script:
+                return self.url
+            if "Send message" in script:
+                return {"found": True, "clicked": True, "wasDisabled": False, "x": 800, "y": 600}
+            if "cleared" in script:
+                return {"found": True, "cleared": True, "len": 0}
+            return None
+
+    fake_ctx = mock.MagicMock()
+    fake_ctx.cookies.return_value = [{"name": "SAPISID", "value": "tok", "domain": ".google.com", "path": "/"}]
+    mock_bridge = mock.MagicMock()
+    mock_bridge.run_on_live_tab.side_effect = lambda _b, cb, **_kw: cb(fake_ctx, _MockPage(), "twin_bridge")
+    client = GoogleChatClient(store=store, policy=pol, vault=chat_vault, cdp_bridge=mock_bridge, allow_daemon_proxy=False)
+
+    src = "**Status:** Good\n* **Item** and `**keep**`\n```\n**block**\n```"
+    expected = "*Status:* Good\n* *Item* and `**keep**`\n```\n**block**\n```"
+
+    preview = client.send_message("spaces/AAQArJOD54w", src, account="kit_web", dry_run=True)
+    assert preview["dry_run"] is True
+    assert preview["payload"]["text"] == expected
+
+    out = client._web_send_message_once(prof, "spaces/AAQArJOD54w", src)
+    assert out["send_method"] == "clipboard_paste"
+    assert pasted_args and pasted_args[0]["text"] == expected
+    assert out["message"]["text"] == expected

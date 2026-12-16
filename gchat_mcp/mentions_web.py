@@ -54,17 +54,68 @@ def load_mention_aliases(state_dir: Path | str | None = None) -> dict[str, tuple
     return merged
 
 _MENTION_AT_RE = re.compile(r"(?<![A-Za-z0-9._+-])@")
-_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")
+_CODE_SPAN_RE = re.compile(r"(?<!`)(`{3,})(?!`)[\s\S]*?(?<!`)\1(?!`)|``[^`\n]+``|`[^`\n]+`")
+_URL_SPAN_RE = re.compile(
+    r"https?://[^\s<>()]+?(?=\*\*(?:\s|$|[.,;:!?])|[.,;:!?]*(?:\s|$))"
+)
+_DUNDER_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])__[A-Za-z0-9_]+__(?:\.[A-Za-z0-9_]+|/)")
+_WEB_BOLD_RE = re.compile(
+    r"(?<!\*)\*\*\*(?!\*)(?!\s|[,.;:!?)\]}](?:\s|$))([^\n*]+?)(?<!\s)(?<!\*)\*\*\*(?!\*)"
+    r"|(?<!\*)\*\*(?!\*)(?!\s|[,.;:!?)\]}](?:\s|$))([^\n]+?)(?<!\s)(?<!\*)\*\*(?!\*)"
+    r"|(?<![A-Za-z0-9_*])__(?![\s_*]|[,.;:!?)\]}](?:\s|$))([^\n]+?)(?<![\s_*])__(?![A-Za-z0-9_*/]|\.[A-Za-z0-9_])"
+)
 
 
-def _mask_code_spans(text: str) -> str:
-    """Replace inline code and fenced code blocks with spaces while keeping character indices identical."""
+def _mask_code_spans(text: str, fill_char: str = " ") -> str:
+    """Replace inline code and fenced code blocks with `fill_char` while keeping character indices identical."""
     chars = list(text)
     for m in _CODE_SPAN_RE.finditer(text):
         for i in range(m.start(), m.end()):
             if chars[i] != "\n":
-                chars[i] = " "
+                chars[i] = fill_char
     return "".join(chars)
+
+
+def _mask_non_markdown_spans(text: str) -> str:
+    """Mask code spans, URLs, and dunder paths with non-whitespace placeholders while preserving indices."""
+    chars = list(_mask_code_spans(text, fill_char="C"))
+    masked_code = "".join(chars)
+    for m in _URL_SPAN_RE.finditer(masked_code):
+        for i in range(m.start(), m.end()):
+            if chars[i] != "\n":
+                chars[i] = "U"
+    masked_urls = "".join(chars)
+    for m in _DUNDER_PATH_RE.finditer(masked_urls):
+        for i in range(m.start(), m.end()):
+            if chars[i] != "\n":
+                chars[i] = "P"
+    return "".join(chars)
+
+
+def _normalize_web_markdown_bold(text: str) -> str:
+    """Convert standard Markdown `**bold**` / `__bold__` into Google Chat Web `*bold*` outside code spans and URLs."""
+    if not text or ("**" not in text and "__" not in text):
+        return text
+    masked = _mask_non_markdown_spans(text)
+    matches = list(_WEB_BOLD_RE.finditer(masked))
+    if not matches:
+        return text
+    out: list[str] = []
+    cursor = 0
+    for m in matches:
+        out.append(text[cursor : m.start()])
+        if m.group(1) is not None:
+            out.append(f"*_{text[m.start(1) : m.end(1)]}_*")
+        elif m.group(2) is not None:
+            out.append(f"*{text[m.start(2) : m.end(2)]}*")
+        else:
+            out.append(f"*{text[m.start(3) : m.end(3)]}*")
+        cursor = m.end()
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+normalize_web_markdown_bold = _normalize_web_markdown_bold
 
 
 _BRACKETED_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._+-])@\[([^\n\]]+)\]")
@@ -128,11 +179,11 @@ def extract_candidate_mentions(text: str) -> list[dict[str, Any]]:
 
         # Standard token scan up to natural delimiter (punctuation, newline, next @, etc.)
         tail = masked[after : after + 64]
-        stop_m = re.search(r"[\n\r,;!?\(\)\[\]\{\}\"<>@/]|(?:\.(?:\s|$))|(?:--)|—", tail)
+        stop_m = re.search(r"[\n\r,;!?\(\)\[\]\{\}\"<>@/*]|(?:\.(?:\s|$))|(?:--)|—", tail)
         span_len = stop_m.start() if stop_m else len(tail)
         raw_after = text[after : after + span_len]
-        # Strip trailing spaces or sentence-end period
-        trimmed = raw_after.rstrip(" \t.")
+        # Strip trailing spaces, asterisks, or sentence-end period
+        trimmed = raw_after.rstrip(" \t.*")
         if trimmed and not trimmed[0].isspace():
             candidates.append(
                 {
@@ -248,7 +299,7 @@ def _find_longest_member_prefix(
     max_words = min(4, len(word_matches))
     for wc in range(max_words, 0, -1):
         sub_end = word_matches[wc - 1].end()
-        sub = query[:sub_end].rstrip(" \t.,;:!?")
+        sub = query[:sub_end].rstrip(" \t.,;:!?*")
         if not sub:
             continue
         matched = _match_query_to_member(sub, members, aliases=aliases)
@@ -653,6 +704,7 @@ def compose_message_with_native_mentions(
     state_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Compose `text` in Google Chat Web using real `@mention` chips when candidates match space members."""
+    text = normalize_web_markdown_bold(text)
     candidates = extract_candidate_mentions(text)
     if not candidates:
         return {"used_native_mentions": False, "mentions": []}

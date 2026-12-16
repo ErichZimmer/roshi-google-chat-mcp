@@ -40,7 +40,11 @@ from .auth import (
     resolve_account_hint,
 )
 from .browser_bridge import LiveBrowserUnavailableError, PersistentCDPBridge
-from .mentions_web import compose_message_with_native_mentions, strip_mention_brackets
+from .mentions_web import (
+    compose_message_with_native_mentions,
+    normalize_web_markdown_bold,
+    strip_mention_brackets,
+)
 from .policy import PrivacyPolicy
 from .reactions_web import (
     EXTRACT_WEB_MESSAGES_JS,
@@ -929,9 +933,10 @@ class GoogleChatClient:
         if not text and not cards_v2 and not attachments:
             raise ValueError("Provide at least one of `text`, `cards_v2`, or `attachments`.")
 
+        outbound_text = normalize_web_markdown_bold(text) if (text and profile.mode == "web") else text
         payload: dict[str, Any] = {}
-        if text:
-            payload["text"] = text
+        if outbound_text:
+            payload["text"] = outbound_text
         if cards_v2:
             payload["cardsV2"] = cards_v2
 
@@ -956,7 +961,7 @@ class GoogleChatClient:
             }
 
         if profile.mode == "web":
-            return self._web_send_message(profile, space_id, text)
+            return self._web_send_message(profile, space_id, outbound_text)
 
         if attachments:
             att_refs = []
@@ -2393,6 +2398,8 @@ class GoogleChatClient:
             )
             if handled:
                 return dict(proxied or {})
+
+        text = normalize_web_markdown_bold(text) if text else text
 
         def _op(context: Any, page: Any, transport: str) -> tuple[str, str, str, bool, int, list[dict[str, Any]]]:
             from_live = transport in ("twin_bridge", "live_browser_cdp")
