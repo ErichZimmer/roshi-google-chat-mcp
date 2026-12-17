@@ -905,7 +905,7 @@ def sync_spaces(
     space: str | None = None,
     account: str | None = None,
     all_accounts: bool = False,
-    max_messages_per_space: int = 250,
+    max_messages_per_space: int | None = None,
     download_media: bool = True,
 ) -> dict[str, Any]:
     """Sync one space or all spaces into `~/RoshiGoogleChat/vault.db`."""

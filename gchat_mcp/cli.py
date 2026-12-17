@@ -131,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--space", default=None)
     p_sync.add_argument("--account", default=None)
     p_sync.add_argument("--all", action="store_true", dest="all_accounts")
-    p_sync.add_argument("--max-messages", type=int, default=250)
+    p_sync.add_argument("--max-messages", type=int, default=None)
     p_sync.add_argument("--no-media", action="store_true")
 
     # import-takeout

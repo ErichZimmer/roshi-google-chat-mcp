@@ -232,3 +232,107 @@ def test_cli_and_mcp_manage_config_round_trip(
     mcp_res = server.manage_config(action="set", key="preferred_browser", value="chrome")
     assert mcp_res["effective"]["preferred_browser"] == "chrome"
     assert mcp_res["sources"]["preferred_browser"] == "workspace"
+
+
+def test_all_six_config_keys_and_per_account_threading_work_at_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gchat_mcp import auth, browser_bridge, client as gclient, policy, voice_web
+    from gchat_mcp.config_store import DEFAULT_STATE_DIR, resolve_state_dir
+    from gchat_mcp.vault import ChatVault
+
+    for var in (
+        "ROSHI_GCHAT_ALLOW_FOCUS_STEAL",
+        "ROSHI_ALLOW_CDP_FALLBACK",
+        "ROSHI_CDP_IDLE_DETACH_SEC",
+        "ROSHI_GCHAT_SYNC_MAX_MESSAGES",
+        "ROSHI_ACCOUNT",
+        "AGY_ACCOUNT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # 3) Single canonical DEFAULT_STATE_DIR shared by config_store & policy
+    assert policy.DEFAULT_STATE_DIR is DEFAULT_STATE_DIR
+    monkeypatch.setenv("ROSHI_GCHAT_STATE_DIR", str(tmp_path))
+    assert auth._resolve_prefs_state_dir() == resolve_state_dir() == tmp_path
+
+    cs = ConfigStore(state_dir=tmp_path)
+
+    # 1a) cdp_idle_detach_sec wired into PersistentCDPBridge
+    bridge = browser_bridge.PersistentCDPBridge(state_dir=tmp_path)
+    assert bridge._effective_idle_cdp_detach_seconds() == 20.0
+    cs.set_value("cdp_idle_detach_sec", 45.5)
+    assert bridge._effective_idle_cdp_detach_seconds() == 45.5
+
+    # 1b) preferred_browser wired into auth.get_preferred_browser (workspace + per-account)
+    cs.set_value("preferred_browser", "brave")
+    assert auth.get_preferred_browser(tmp_path) == "brave"
+    cs.set_value("preferred_browser", "chrome", account="work")
+    assert auth.get_preferred_browser(tmp_path, account="work") == "chrome"
+    assert auth.get_preferred_browser(tmp_path, account="personal") == "brave"
+
+    # 1c) default_account wired into AccountStore.get_default_alias
+    acct_store = auth.AccountStore(state_dir=tmp_path)
+    acct_store.upsert_account(
+        auth.AccountProfile(alias="personal", mode="web", email="p@example.com"),
+        make_default=True,
+    )
+    acct_store.upsert_account(
+        auth.AccountProfile(alias="work", mode="web", email="w@example.com"),
+        make_default=False,
+    )
+    assert acct_store.get_default_alias() == "personal"
+    cs.set_value("default_account", "work")
+    assert acct_store.get_default_alias() == "work"
+
+    # 1d) sync_max_messages wired into GoogleChatClient.sync_space (workspace + per-account)
+    cs.set_value("sync_max_messages", 80)
+    cs.set_value("sync_max_messages", 35, account="work")
+    pol = policy.PrivacyPolicy(path=tmp_path / "privacy_policy.json")
+    vlt = ChatVault(vault_dir=tmp_path / "vault", policy=pol)
+    gc = gclient.GoogleChatClient(store=acct_store, policy=pol, vault=vlt)
+    seen_limits: list[tuple[str, int]] = []
+
+    def fake_fetch(space_id: str, *, account: str | None = None, max_messages: int = 500) -> list[dict]:
+        seen_limits.append((str(account), int(max_messages)))
+        return []
+
+    monkeypatch.setattr(gc, "fetch_messages_live", fake_fetch)
+    gc.sync_space("spaces/S1", account="personal", download_media=False)
+    gc.sync_space("spaces/S1", account="work", download_media=False)
+    gc.sync_space("spaces/S1", account="work", max_messages=12, download_media=False)
+    assert seen_limits == [("personal", 80), ("work", 35), ("work", 12)]
+
+    # 2) Per-account state_dir + account_hint threading in TwinBridgeClient & bring_tab_to_front_if_allowed
+    cs.set_value("allow_focus_steal", False)
+    cs.set_value("allow_focus_steal", True, account="work")
+
+    captured_activates: list[bool] = []
+
+    def fake_dispatch(self, action, params=None, **kwargs):
+        if action == "tabs.ensure":
+            captured_activates.append(bool((params or {}).get("activate")))
+            return {"tab": {"id": 7, "url": "https://chat.google.com/"}, "opened_new": False}
+        if action == "cdp.command":
+            return {"ok": True}
+        return {}
+
+    monkeypatch.setattr(twin_bridge_client.TwinBridgeClient, "dispatch", fake_dispatch)
+    tb_personal = twin_bridge_client.TwinBridgeClient(
+        account_hint="personal", state_dir=tmp_path
+    )
+    tb_work = twin_bridge_client.TwinBridgeClient(
+        account_hint="work", state_dir=tmp_path
+    )
+    tb_personal.ensure_tab("https://chat.google.com/")
+    tb_work.ensure_tab("https://chat.google.com/")
+    assert captured_activates == [False, True]
+
+    class FakePage:
+        def __init__(self, client_obj):
+            self.client = client_obj
+            self.tab_id = 7
+
+    assert voice_web.bring_tab_to_front_if_allowed(FakePage(tb_personal)) is False
+    assert voice_web.bring_tab_to_front_if_allowed(FakePage(tb_work)) is True
+

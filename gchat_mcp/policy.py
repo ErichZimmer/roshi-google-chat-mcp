@@ -15,9 +15,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-DEFAULT_STATE_DIR = Path(
-    os.environ.get("ROSHI_GCHAT_STATE_DIR") or (Path.home() / ".roshi-google-chat-mcp")
-)
+from .config_store import DEFAULT_STATE_DIR
+
 DEFAULT_POLICY_PATH = DEFAULT_STATE_DIR / "privacy_policy.json"
 
 

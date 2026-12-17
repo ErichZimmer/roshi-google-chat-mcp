@@ -253,6 +253,7 @@ def ensure_twin_bridge_session(
     wait_seconds: float = 20.0,
     wake_if_closed: bool = True,
     raise_if_installed: bool = False,
+    state_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
     """Return a ready TWiN's Bridge session dict, waking the resolved browser profile if closed.
 
@@ -283,7 +284,11 @@ def ensure_twin_bridge_session(
         return matched
 
     target_installed = _is_target_bridge_installed(st, browser_id=eff_bid, profile_directory=eff_pdir)
-    strict = bool(raise_if_installed and target_installed and not _cdp_fallback_forced_by_env())
+    strict = bool(
+        raise_if_installed
+        and target_installed
+        and not _cdp_fallback_forced_by_env(state_dir=state_dir, account=account_hint)
+    )
 
     # If all matching sessions are paused, respect user pause without spawning windows!
     if sessions and all(s.get("paused") for s in sessions):
@@ -405,12 +410,14 @@ class TwinBridgeClient:
         browser_id: str = "",
         profile_directory: str = "",
         account_hint: str = "",
+        state_dir: Path | str | None = None,
     ) -> None:
         self.mcp_id = mcp_id
         self.session_id = session_id
         self.browser_id = browser_id
         self.profile_directory = profile_directory
         self.account_hint = account_hint
+        self.state_dir = state_dir
 
     def dispatch(
         self,
@@ -546,7 +553,10 @@ class TwinBridgeClient:
         force_new: bool = False,
         timeout: float = 40.0,
     ) -> tuple[dict[str, Any], bool]:
-        effective_activate = bool(activate or _focus_steal_allowed_by_env())
+        effective_activate = bool(
+            activate
+            or _focus_steal_allowed_by_env(state_dir=self.state_dir, account=self.account_hint or None)
+        )
         payload: dict[str, Any] = {
             "url": url,
             "match_prefixes": ["__never_reuse__"] if force_new else match_prefixes,
@@ -579,7 +589,10 @@ class TwinBridgeClient:
         force_new: bool = False,
         probe_timeout: float = 3.5,
     ) -> tuple["TwinBridgeContext", "TwinBridgePage", bool]:
-        effective_activate = bool(activate or _focus_steal_allowed_by_env())
+        effective_activate = bool(
+            activate
+            or _focus_steal_allowed_by_env(state_dir=self.state_dir, account=self.account_hint or None)
+        )
         indicator = {
             "serviceName": service_name,
             "statusText": status_text,

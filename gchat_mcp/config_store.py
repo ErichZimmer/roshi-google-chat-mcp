@@ -23,6 +23,9 @@ from typing import Any
 
 CONFIG_SCHEMA_VERSION = 1
 CONFIG_FILENAME = "config.json"
+DEFAULT_STATE_DIR = Path(
+    os.environ.get("ROSHI_GCHAT_STATE_DIR") or (Path.home() / ".roshi-google-chat-mcp")
+)
 
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
@@ -103,7 +106,7 @@ def resolve_state_dir(state_dir: Path | str | None = None) -> Path:
     env_dir = (os.environ.get("ROSHI_GCHAT_STATE_DIR") or "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
-    return Path.home() / ".roshi-google-chat-mcp"
+    return DEFAULT_STATE_DIR
 
 
 def _is_windows_reserved_component(component: str) -> bool:
@@ -477,4 +480,32 @@ def get_effective_bool(
         val = get_effective_value(key, state_dir=state_dir, account=account)
         return bool(val) if val is not None else default
     except ConfigError:
+        return default
+
+
+def get_effective_int(
+    key: str,
+    *,
+    state_dir: Path | str | None = None,
+    account: str | None = None,
+    default: int = 0,
+) -> int:
+    try:
+        val = get_effective_value(key, state_dir=state_dir, account=account)
+        return int(val) if val is not None else default
+    except (ConfigError, TypeError, ValueError):
+        return default
+
+
+def get_effective_float(
+    key: str,
+    *,
+    state_dir: Path | str | None = None,
+    account: str | None = None,
+    default: float = 0.0,
+) -> float:
+    try:
+        val = get_effective_value(key, state_dir=state_dir, account=account)
+        return float(val) if val is not None else default
+    except (ConfigError, TypeError, ValueError):
         return default
